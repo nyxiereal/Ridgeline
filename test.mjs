@@ -819,13 +819,17 @@ tick++
 const beforeAbort = samples
 call(...tasks.shift())
 interrupt = true
-tick++
-assert.throws(() => call(...tasks.shift()), abort)
+// Enough cutoffs to exhaust the WASM stack if callbacks keep their abandoned frames.
+const cutoffs = 100
+for (let i = 0; i < cutoffs; i++) {
+  tick++
+  assert.throws(() => call(...tasks.shift()), abort)
+  tick += 2n
+  follow()
+}
 interrupt = false
-tick += 2n
-follow()
 run()
-assert.equal(samples, beforeAbort + 18)
+assert.equal(samples, beforeAbort + 1 + cutoffs + 16)
 assert.deepEqual(sent[0], recoveredSurface)
 assert.equal(sent.at(-1)[3], 8)
 console.log('Interrupted snapshot restarted with a clean encoder')

@@ -1103,7 +1103,7 @@ static int resolve(uint64_t ctx, Job *j, uint64_t *world) {
     return !calcite_v1_world_by_name(ctx, raw, j->len, world);
 }
 
-int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n) {
+int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n) {
     int64_t tick;
     if (calcite_v1_server_tick(ctx, &tick))
         return 0;
