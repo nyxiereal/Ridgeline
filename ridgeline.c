@@ -330,6 +330,8 @@ static uint64_t serial;
 static unsigned active = JOBS, chunk;
 static int64_t last_step = -1;
 static int reading, encoding, dirty;
+// An interrupted WASM call can leave persistent memory between two writes.
+static volatile int sampling;
 static uint32_t update_id;
 
 static int coordinate(uint64_t bits) { return (int)((bits & 0x0fffffff) ^ 0x08000000) - 0x08000000; }
@@ -702,6 +704,23 @@ static Text file_result(uint64_t ctx, uint64_t op, uint8_t *result, unsigned cap
     return (Text){result + 18, size - 19};
 }
 
+static void recover_tasks(uint64_t ctx, int64_t tick) {
+    // A one-shot task can be consumed before its player binds or its callback runs.
+    for (unsigned i = 0; i < JOBS; i++) {
+        Pending *q = &queue[i];
+        if (q->job.player && tick - q->last_run > (active == i ? 1 : 8)) {
+            calcite_v1_task_cancel(ctx, q->task);
+            // A skipped callback leaves completed chunks intact. A partial write does not.
+            if (active == i && sampling)
+                active = JOBS;
+            q->offset = 0;
+            q->last_run = tick;
+            if (schedule(ctx, i, 1))
+                finish(i);
+        }
+    }
+}
+
 #include "flight.h"
 
 static void loaded(uint64_t ctx, unsigned i, unsigned n) {
@@ -744,6 +763,19 @@ static void loaded(uint64_t ctx, unsigned i, unsigned n) {
     q->version = e->version;
 }
 
+static int still_waiting(uint64_t ctx, unsigned i, int64_t tick) {
+    Pending *q = &queue[i];
+    uint64_t conn;
+    if (!calcite_v1_player_connection(ctx, q->job.player, &conn)) {
+        if (tick <= q->deadline)
+            return 1;
+        if (q->job.type == REQUEST)
+            reject(ctx, conn, q->job.future, 2);
+    }
+    finish(i);
+    return 0;
+}
+
 static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
     Pending *q = &queue[i];
     if (!q->job.player || q->job.player != j->player || q->job.future != j->future || q->job.pos != j->pos)
@@ -783,37 +815,29 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
                 goto failed;
             return;
         }
-        if (active != JOBS) {
-            uint64_t live;
-            if (calcite_v1_player_connection(ctx, queue[active].job.player, &live) ||
-                tick > queue[active].deadline)
-                finish(active);
-            else {
-                // Start loading once while the older section is still being sampled.
-                if (c.generation && c.slices > 24 && !q->prefetched) {
-                    q->prefetched = 1;
-                    if (request_chunks(ctx, q, c, 0) < 0)
-                        goto failed;
-                }
-                if (!schedule(ctx, i, c.slices > 24 ? 1 : 5))
-                    return;
-                goto failed;
+        if (active != JOBS && still_waiting(ctx, active, tick)) {
+            // Start loading once while the older section is still being sampled.
+            if (c.generation && c.slices > 24 && !q->prefetched) {
+                q->prefetched = 1;
+                if (request_chunks(ctx, q, c, 0) < 0)
+                    goto failed;
             }
+            if (!schedule(ctx, i, c.slices > 24 ? 1 : 5))
+                return;
+            goto failed;
         }
         // A newly arrived request must not jump ahead of a sleeping retry.
         for (unsigned k = 0; k < JOBS; k++) {
             if (!queue[k].job.player || queue[k].order >= q->order)
                 continue;
-            uint64_t live;
-            if (calcite_v1_player_connection(ctx, queue[k].job.player, &live) || tick > queue[k].deadline) {
-                finish(k);
+            if (!still_waiting(ctx, k, tick))
                 continue;
-            }
             if (!schedule(ctx, i, 2))
                 return;
             goto failed;
         }
         surface_only = c.mask;
+        sampling = 1;
         active = i;
         if (!q->started)
             q->deadline = tick + 600;
@@ -822,12 +846,14 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         memset(slots, 0, sizeof slots);
         for (unsigned k = 0; k < 4096; k++)
             columns[k].n = 0;
+        sampling = 0;
     }
     if (surface_only != (int)c.mask)
         goto failed;
     if (tick != last_step) {
         last_step = tick;
         MARK("progress");
+        sampling = 1;
         int result = progress(ctx, q, c, now);
         if (result < 0) {
             MARK("failed");
@@ -851,6 +877,7 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
                 goto failed;
             return;
         }
+        sampling = 0;
     }
     if (!schedule(ctx, i, 1))
         return;
@@ -1005,7 +1032,7 @@ uint32_t calcite_v1_plugin_abi(void) { return CALCITE_V1_ABI_VERSION; }
 int32_t calcite_v1_on_load(uint64_t ctx) {
     uint64_t sub;
     int rc = calcite_v1_config_write_default(ctx, TEXT(defaults));
-    if (!rc && config(ctx).flight)
+    if (!rc)
         rc = calcite_v1_task_schedule(ctx, CALCITE_V1_TASK_OWNER_GLOBAL, 0, 1, 1, FLIGHT, NULL, 0, &sub);
     static const unsigned events[] = {CALCITE_V1_EVENT_BLOCK_BREAK, CALCITE_V1_EVENT_BLOCK_PLACE,
                                       CALCITE_V1_EVENT_PISTON_MOVE, CALCITE_V1_EVENT_FALLING_BLOCK_LAND,
@@ -1033,6 +1060,7 @@ int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_
     if (calcite_v1_server_tick(ctx, &tick))
         return 0;
     if (target == FLIGHT && kind == CALCITE_V1_CALL_KIND_TASK) {
+        recover_tasks(ctx, tick);
         follow(ctx, tick);
         return 0;
     }

@@ -36,6 +36,8 @@ const snapshot = tag(10, '', compound(tag(3, 'yPos', be(-4)), tag(9, 'sections',
   byte(10), be(24), ...Array.from({ length: 24 }, (_, i) => section(i - 4)))))
 let data = snapshot, settings = ''
 
+const flight = 0x464c5954n
+let scheduled = 0
 const host = {
   log() {},
   server_players() { return 0 },
@@ -97,6 +99,11 @@ const host = {
   scratch_read(ctx, handle, offset, len, p, cap) { return data.copy(memory(p, cap)) },
   scratch_free() {},
   task_schedule(ctx, owner, player, delay, period, id, p, n, out) {
+    if (owner === 0) {
+      assert.deepEqual([player, delay, BigInt(id)], [0n, 1, flight])
+      scheduled = period
+      return 0
+    }
     assert.equal(player, 7n)
     tasks.push([Buffer.from(memory(p, n)), BigInt(id), 2])
     memory(out, 8).writeBigUInt64LE(11n)
@@ -597,14 +604,56 @@ run()
 assert.equal(sent.at(-1).readUInt32BE(4), 4)
 console.log('Per-tick request refill passed')
 
-const flight = 0x464c5954n
-let playerX = -1, dimension = 1n, scheduled = false, reports = 0
-const schedulePlayer = host.task_schedule
-host.task_schedule = (ctx, owner, player, delay, period, id, ...args) => {
-  if (owner === 1) return schedulePlayer(ctx, owner, player, delay, period, id, ...args)
-  assert.deepEqual([owner, player, delay, period, BigInt(id)], [0, 0n, 1, 1, flight])
-  scheduled = true
+const follow = () => call(Buffer.alloc(0), flight, 2)
+let recoveredSurface
+for (const mode of ['', 'anti_xray = 1\n']) {
+  settings = mode
+  scheduled = 0
+  wasm = instantiate()
+  assert.equal(wasm.calcite_v1_on_load(0n), 0)
+  assert.equal(scheduled, 1)
+  sent.length = 0
+  call(request)
+  call(...job)
+  tick++
+  call(...tasks.shift())
+  const lost = tasks.shift()
+  assert(lost)
+  tick++
+  follow()
+  assert.equal(tasks.length, 0)
+  tick++
+  follow()
+  assert.deepEqual(tasks, [lost])
+  run()
+  assert.equal(sent.length, 2)
+  if (mode) recoveredSurface = sent[0]
+  else assert.deepEqual(sent[0], split)
+  assert.equal(sent.at(-1)[3], 8)
+  tick += 12n
+  follow()
+  assert.equal(tasks.length, 0)
 }
+console.log('Interrupted live requests recover without flight prefetch, including anti-xray')
+
+// A later job can observe the timeout before the lost callback is retried.
+wasm = instantiate()
+sent.length = 0
+call(request)
+call(...job)
+tick++
+call(...tasks.shift())
+tasks.shift()
+tick += 601n
+const later = Buffer.from(request)
+later.writeUInt32BE(42, 4)
+call(later)
+call(...job)
+run()
+assert.deepEqual(sent.map(b => [b[3], b.readUInt32BE(4)]), [[6, 0x12345678], [10, 42], [8, 42]])
+console.log('Expired request received an error before the next section')
+
+let playerX = -1, dimension = 1n, reports = 0
 host.server_players = (ctx, p) => {
   const record = memory(p, 88).fill(0)
   record.writeBigUInt64LE(dimension, 8)
@@ -626,9 +675,8 @@ host.async_file = (ctx, op, p, n, data, len, target, out) => {
 settings = 'baked_overworld = 1\nflight_prefetch = 1\nradius = 256\n'
 wasm = instantiate()
 assert.equal(wasm.calcite_v1_on_load(0n), 0)
-assert(scheduled)
+assert.equal(scheduled, 1)
 tickets.length = 0
-const follow = () => call(Buffer.alloc(0), flight, 2)
 function route(stamp) {
   const words = [stamp, 0n, 0x5006n, 0xfffffff06n, 6n, 0x106n, 0x206n, 0x306n]
   const bytes = Buffer.alloc(words.length * 8)
@@ -668,7 +716,7 @@ follow()
 assert.equal(tickets.length, 64)
 console.log('Lost player task rescheduled once')
 
-// Drop the callback after the first chunk. A retry must sample that chunk again.
+// Skip a callback after a clean boundary. The completed chunk must survive.
 const flightFiles = host.async_file
 host.async_file = (ctx, op, p, n, ...rest) =>
   memory(p, n).toString().startsWith('baked/') ? -1 : flightFiles(ctx, op, p, n, ...rest)
@@ -686,9 +734,40 @@ tasks.shift()
 tick += 10n
 follow()
 run()
-assert.equal(samples, firstSample + 17)
+assert.equal(samples, firstSample + 16)
 assert.deepEqual(sent.shift(), split)
-console.log('Interrupted sample restarted with a clean encoder')
+console.log('Skipped callback preserved the completed chunk')
+
+// An interruption inside the snapshot read must discard the unfinished sample.
+settings = 'anti_xray = 1\n'
+sent.length = 0
+const scratch = host.scratch_read
+const abort = new Error('test interruption')
+let interrupt = false
+host.scratch_read = (...args) => {
+  if (interrupt) throw abort
+  return scratch(...args)
+}
+wasm = instantiate()
+host.scratch_read = scratch
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+call(request)
+call(...job)
+tick++
+const beforeAbort = samples
+call(...tasks.shift())
+interrupt = true
+tick++
+assert.throws(() => call(...tasks.shift()), abort)
+interrupt = false
+tick += 2n
+follow()
+run()
+assert.equal(samples, beforeAbort + 18)
+assert.deepEqual(sent[0], recoveredSurface)
+assert.equal(sent.at(-1)[3], 8)
+console.log('Interrupted snapshot restarted with a clean encoder')
+settings = 'baked_overworld = 1\nflight_prefetch = 1\nradius = 256\n'
 
 wasm = instantiate()
 assert.equal(wasm.calcite_v1_on_load(0n), 0)

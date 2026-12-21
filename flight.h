@@ -44,20 +44,6 @@ static void follow(uint64_t ctx, int64_t tick) {
         return;
     unsigned count = bytes / sizeof *players;
     if (tick >= next_plan) {
-        // A one-shot task can be consumed before its player binds or its callback runs.
-        for (unsigned i = 0; i < JOBS; i++) {
-            Pending *q = &queue[i];
-            if (q->job.player && tick - q->last_run > 8) {
-                calcite_v1_task_cancel(ctx, q->task);
-                // A tick cutoff can leave the encoder halfway through a field.
-                if (active == i)
-                    active = JOBS;
-                q->offset = 0;
-                q->last_run = tick;
-                if (schedule(ctx, i, 1))
-                    finish(i);
-            }
-        }
         uint64_t positions[32];
         unsigned n = 0;
         int moved = 0;
