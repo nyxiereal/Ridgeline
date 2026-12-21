@@ -158,6 +158,7 @@ assert.equal(sent[0].toString('hex'), '0011000812345678011234567800000000')
 writeFileSync('build/split.bin', split)
 writeFileSync('build/response.bin', sent.shift())
 const before = samples
+call(request)
 call(...job)
 run()
 assert.deepEqual(sent.shift(), split)
@@ -605,6 +606,67 @@ assert.equal(sent.at(-1).readUInt32BE(4), 4)
 console.log('Per-tick request refill passed')
 
 const follow = () => call(Buffer.alloc(0), flight, 2)
+// A dropped message never reaches the player queue. Accept exactly one copy.
+settings = ''
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+sent.length = 0
+call(request)
+const original = job
+job = undefined
+tick += 8n
+follow()
+assert.equal(job, undefined)
+tick++
+follow()
+assert.deepEqual(job, original)
+call(...job)
+run()
+call(...original)
+assert.equal(tasks.length, 0)
+assert.deepEqual(sent.map(b => b[3]), [10, 8])
+for (const cancel of ['0011000512345678', '001100010000']) {
+  sent.length = 0
+  call(request)
+  const late = job
+  call(Buffer.from(cancel, 'hex'))
+  call(...job)
+  job = undefined
+  tick += 10n
+  follow()
+  assert.equal(job, undefined)
+  call(...late)
+  assert.equal(tasks.length, 0)
+  assert.equal(sent.length, 0)
+}
+call(request)
+tick += 601n
+follow()
+assert.deepEqual(sent.map(b => [b[3], b.readUInt32BE(4)]), [[6, 0x12345678]])
+call(...job)
+assert.equal(tasks.length, 0)
+// A new request may reuse the same client ID while an old copy is in transit.
+const expired = job
+call(request)
+call(...expired)
+assert.equal(tasks.length, 0)
+call(...job)
+run()
+assert.deepEqual(sent.splice(0).map(b => b[3]), [6, 10, 8])
+for (let id = 1; id <= 81; id++) {
+  const b = Buffer.from(request)
+  b.writeUInt32BE(id, 4)
+  call(b)
+}
+assert.deepEqual(sent.map(b => [b[3], b.readUInt32BE(4), b.readUInt32BE(8)]), [[6, 81, 0]])
+call(Buffer.from('001100010000', 'hex'))
+call(...job)
+job = undefined
+tick += 10n
+follow()
+assert.equal(job, undefined)
+console.log('Lost messages recover once and respect cancellation, close and timeout')
+
 let recoveredSurface
 for (const mode of ['', 'anti_xray = 1\n']) {
   settings = mode

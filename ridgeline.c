@@ -105,7 +105,17 @@ typedef struct {
     unsigned type, len;
     uint8_t level[150];
     uint8_t sync;
+    uint32_t receipt;
 } Job;
+
+// Keep a request until its player callback accepts it. Late copies must not start a second job.
+static struct { Job job; uint64_t connection; int64_t sent, expires; } inbox[JOBS];
+static uint32_t receipt;
+
+static int post(uint64_t ctx, Job *j) {
+    return calcite_v1_message_send(ctx, CALCITE_V1_MESSAGE_TARGET_PLAYER, j->player, JOB,
+                                   (uint8_t *)j, sizeof *j, 0);
+}
 
 typedef struct {
     unsigned radius, rate, ttl, generation, updates, slices, mask, baked, flight;
@@ -211,7 +221,7 @@ static unsigned sync_rate(Config c) {
     return c.baked && c.rate > 4 ? 4 : c.rate;
 }
 
-static void receive(uint64_t ctx, const uint8_t *p, unsigned n) {
+static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
     if (n < 4 || read_be(p, 2) != 17)
         return;
     unsigned type = read_be(p + 2, 2);
@@ -261,11 +271,39 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n) {
                 j.timestamp = read_be(p + 19 + j.len, 8);
             memcpy(j.level, p + 10, j.len);
         }
-        if (!calcite_v1_connection_player(ctx, CURRENT, &j.player) &&
-            calcite_v1_message_send(ctx, CALCITE_V1_MESSAGE_TARGET_PLAYER, j.player, JOB, (uint8_t *)&j,
-                                    sizeof j, 0) &&
-            type == REQUEST)
+        if (calcite_v1_connection_player(ctx, CURRENT, &j.player))
+            return;
+        unsigned slot = JOBS;
+        for (unsigned i = 0; i < JOBS; i++) {
+            Job *old = &inbox[i].job;
+            if (old->player == j.player && (type == CLOSE || old->future == j.future)) {
+                if (type == REQUEST)
+                    return;
+                old->player = 0;
+            }
+            if (!old->player)
+                slot = i;
+        }
+        if (type != REQUEST) {
+            post(ctx, &j);
+            return;
+        }
+        if (slot == JOBS) {
+            reject(ctx, CURRENT, j.future, 0);
+            return;
+        }
+        if (calcite_v1_player_connection(ctx, j.player, &inbox[slot].connection)) {
             reject(ctx, CURRENT, j.future, 2);
+            return;
+        }
+        j.receipt = ++receipt;
+        inbox[slot].job = j;
+        inbox[slot].sent = tick;
+        inbox[slot].expires = tick + 600;
+        if (post(ctx, &j)) {
+            inbox[slot].job.player = 0;
+            reject(ctx, CURRENT, j.future, 2);
+        }
     }
 }
 
@@ -707,6 +745,16 @@ static Text file_result(uint64_t ctx, uint64_t op, uint8_t *result, unsigned cap
 static void recover_tasks(uint64_t ctx, int64_t tick) {
     // A one-shot task can be consumed before its player binds or its callback runs.
     for (unsigned i = 0; i < JOBS; i++) {
+        Job *waiting = &inbox[i].job;
+        if (waiting->player && tick - inbox[i].sent > 8) {
+            if (tick > inbox[i].expires) {
+                reject(ctx, inbox[i].connection, waiting->future, 2);
+                waiting->player = 0;
+            } else {
+                inbox[i].sent = tick;
+                post(ctx, waiting);
+            }
+        }
         Pending *q = &queue[i];
         if (q->job.player && tick - q->last_run > (active == i ? 1 : 8)) {
             calcite_v1_task_cancel(ctx, q->task);
@@ -1079,7 +1127,7 @@ int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_
     if (kind == CALCITE_V1_CALL_KIND_MESSAGE && target != JOB) {
         uint8_t input[192];
         if (n <= sizeof input && calcite_v1_invocation_input(ctx, input, n) == (int)n)
-            receive(ctx, input, n);
+            receive(ctx, input, n, tick);
         return 0;
     }
     Job j;
@@ -1089,6 +1137,14 @@ int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_
         step(ctx, target - JOB, &j, tick);
         refresh(ctx, tick);
     } else if (kind == CALCITE_V1_CALL_KIND_MESSAGE && target == JOB) {
+        unsigned slot = 0;
+        if (j.type == REQUEST) {
+            while (slot < JOBS && (inbox[slot].job.player != j.player || inbox[slot].job.receipt != j.receipt))
+                slot++;
+            if (slot == JOBS)
+                return 0;
+            j = inbox[slot].job;
+        }
         uint64_t world = 0;
         if (j.type == CANCEL || j.type == CLOSE || (j.type == REQUEST && resolve(ctx, &j, &world)))
             enqueue(ctx, &j, world, tick);
@@ -1097,6 +1153,8 @@ int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_
             if (!calcite_v1_player_connection(ctx, j.player, &conn))
                 reject(ctx, conn, j.future, 2);
         }
+        if (j.type == REQUEST)
+            inbox[slot].job.player = 0;
     }
     return 0;
 }
