@@ -8,7 +8,9 @@ Ridgeline is a server plugin for Calcite 26.4.1. It sends low-detail terrain to 
 
 Ridgeline serves terrain beyond the server view distance. It requests missing chunks from Calcite and reads the resulting Anvil snapshots in the player's dimension. Each 64×64 section preserves all 4,096 columns, including caves, block properties, per-block biomes and available sky and block light. The plugin sends the result in pieces of up to 128 KiB. DH builds coarser levels on the client.
 
-**Generation is on by default.** Exploring new areas can grow the world on disk. Full terrain also reveals underground blocks, including ores. The plugin reads snapshots directly, so packet-level anti-xray filters do not conceal them.
+**Generation is on by default.** Exploring new areas can grow the world on disk. Full terrain also reveals underground blocks, including ores. Packet filters cannot hide blocks in the snapshots Ridgeline reads. Set `anti_xray = 1` before players connect if you want to hide caves and buried blocks.
+
+With that setting, Ridgeline extends the first non-air block in each column down to the world floor and omits beacon data. Exposed ores remain visible. Trees, water and Nether roofs can hide the terrain beneath them. Changing the setting cannot erase terrain already saved by clients.
 
 ## Build and install
 
@@ -29,7 +31,7 @@ Enable distant generation in the DH client. The client must announce the channel
 
 ## Settings
 
-Calcite creates `plugins/ridgeline/config.toml` on first load. Restart after editing. Use decimal integers.
+Calcite creates `plugins/ridgeline/config.toml` on first load. Restart after editing. Use decimal integers. If you upgrade from 0.2, set `slices_per_tick = 24` in your existing file to use the new default.
 
 | Key | Default | Range | Purpose |
 | --- | --- | --- | --- |
@@ -38,18 +40,21 @@ Calcite creates `plugins/ridgeline/config.toml` on first load. Restart after edi
 | `cache_seconds` | 120 | 1 to 3600 | Lifetime of a cached section |
 | `generation` | 1 | 0 or 1 | Set to 0 to serve only loaded or cached terrain |
 | `updates` | 1 | 0 or 1 | Send updates after observed block changes |
-| `slices_per_tick` | 4 | 1 to 8 | Number of 16-block-high slices processed per sampling tick |
+| `slices_per_tick` | 24 | 1 to 24 | Maximum number of 16-block-high slices per sampling tick. Complex slices use more of the tick budget |
+| `anti_xray` | 0 | 0 or 1 | Set to 1 to send only the top of each column and omit beacon data |
 
 The manifest requests `world_write` for terrain tickets and `events` for updates. Calcite grants both on request. Ridgeline never edits blocks.
 
-## Limits
+## Performance and limits
 
-- Calcite allows 16 terrain tickets server-wide, each lasting 100 ticks. One section spans 16 chunks. Generation can take longer when other plugins hold tickets. Cancellation stops queued work. Existing tickets expire on the server.
-- Each region instance builds one section at a time, queues up to 16 jobs and caches eight sections in memory. An active job times out after 600 ticks. The cache disappears on restart. After eviction, a timestamp sync can resend an unchanged section.
-- Break, place, piston and falling-block events invalidate the affected cached section. Up to eight recent recipients can receive a refresh. Changes outside these events, including commands and distant piston effects, can remain stale until a later request. Updates use the same queue and distance limits.
-- A snapshot must fit below 1 MiB and within 16,383 NBT tags. A section can contain 4,096 material and biome pairs and 192 runs per column. Ridgeline rejects encoded sections over 1,047,987 bytes. The plugin needs region access to all 16 chunks.
-- Missing light arrays use zero block light and carry skylight down from above. The initial skylight is zero in the Nether and End and 15 elsewhere. Active beacons with saved levels send white beams, up to 128 per section. Stained glass tint is unavailable.
-- The plugin accepts dimension IDs up to 150 bytes. DH level keys replace dots and slashes with underscores. Avoid dimensions whose keys collide. Live testing covered the Overworld. The automated test also exercises Nether and End requests.
+A live Fabric client saved terrain beyond the server view distance in the Overworld, Nether and End with Calcite's default 10 ms deadline. Overworld sections took 2 to 5 seconds in that run. In a separate Wasmtime test that repeated the same loaded chunk 16 times, the first response moved from tick 136 to tick 42. Generation, queue depth and terrain complexity affect delivery time.
+
+- Calcite allows 16 terrain tickets server-wide. Each expires after 100 ticks. One section spans 16 chunks. Ridgeline needs region access to all of them. Cancellation stops queued work and further packets. Existing tickets expire on the server.
+- Each region instance builds one section at a time and queues up to 16 jobs. An active build times out after 600 ticks. The cache holds up to 128 sections in 16 MiB and clears on restart. After eviction, a timestamp sync can resend unchanged terrain.
+- Ridgeline tracks up to 32 recipients for each of the last 128 distinct sections, even after the terrain bytes leave the cache. It refreshes nearby recipients when Calcite reports a break, placement, piston move, falling block landing or explosion. Event data must fit in 64 KiB and 4,095 NBT tags. Changes without an event, including command edits, can remain stale until a later request.
+- A chunk snapshot must fit below 4 MiB and within 65,535 NBT tags. A section can contain 4,096 material and biome pairs and 512 runs per column. Ridgeline sends up to 512 KiB per transfer per callback and rejects sections above 8 MiB.
+- Missing light arrays use zero block light and carry skylight down from above. Without a saved skylight layer above the terrain, the initial value is zero in the Nether and End and 15 elsewhere. Ridgeline reads up to 128 active beacons per section. It combines stained glass and pane colors into one tint per beam. The snapshot must include the beacon's saved level.
+- Dimension IDs can contain up to 150 bytes. DH level keys encode dots as uppercase `D` and slashes as uppercase `S`. Minecraft IDs use lowercase letters, so these keys are distinct. Custom dimensions with dots or slashes get a new client cache key after upgrading from 0.2.
 
 ## Verify
 
@@ -62,4 +67,4 @@ deps=$(find "$LIBRARIES" -name '*.jar' | paste -sd:)
 java -ea -cp "$DH_JAR:$deps" Verify.java
 ```
 
-The check decodes session settings, level initialization, terrain transfers, updates and beacon payloads. It checks all 4,096 columns and the checksum with DH's unit-test data source. That path skips Minecraft's biome and block registry lookup. A live client is still needed to check rendering and network delivery.
+The check decodes session settings, level initialization, terrain transfers, updates and beacon payloads. It checks all 4,096 columns and the checksum with DH's unit-test data source, including a 4.6 MiB section with 384 runs per column. That path skips Minecraft's biome and block registry lookup. A live client is still needed to check rendering and network delivery.

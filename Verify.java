@@ -62,15 +62,24 @@ class Verify {
             }
         }
 
-        var buf = Unpooled.wrappedBuffer(Files.readAllBytes(Path.of("build", "multi.bin")));
+        verifySection("custom", 1);
+        verifySection("multi", 24);
+        verifySection("large", 384);
+    }
+
+    private static void verifySection(String file, int runs) throws Exception {
+        var buf = Unpooled.wrappedBuffer(Files.readAllBytes(Path.of("build", file + ".bin")));
         try (var dto = FullDataSourceV2DTO.CreateEmptyDataSourceForDecoding()) {
             dto.decode(buf);
             assert !buf.isReadable();
             try (var data = dto.createUnitTestDataSource()) {
-                for (var column : data.dataPoints) assert column.size() == 24;
+                for (var column : data.dataPoints) {
+                    assert column.size() == runs;
+                    if (file.equals("custom")) assert FullDataPointUtil.getSkyLight(column.getLong(0)) == 7;
+                }
                 assert dto.dataChecksum == data.hashCode();
             }
         }
-        System.out.println("Reassembled multi-packet section");
+        System.out.println("Verified " + runs + " runs in each column");
     }
 }

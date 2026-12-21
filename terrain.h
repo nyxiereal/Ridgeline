@@ -7,10 +7,10 @@ typedef struct {
     Text name, value;
     unsigned next, type, count;
 } Tag;
-static Tag chunk_tags[16384], *tags = chunk_tags;
-static unsigned capacity = 16384;
+static Tag chunk_tags[65536], *tags = chunk_tags;
+static unsigned capacity = 65536;
 static unsigned ntags;
-static uint8_t snapshot[1048576];
+static uint8_t snapshot[4194304];
 static const uint8_t *cursor, *limit;
 static int bad;
 
@@ -155,7 +155,7 @@ static int state_name(unsigned t, Name *name) {
 }
 
 typedef struct {
-    unsigned size, bits, per;
+    unsigned size, bits, per, quart;
     uint64_t words[1024];
     Name names[4096];
 } Palette;
@@ -167,6 +167,7 @@ static int unpack(Palette *p, unsigned t, unsigned min_bits) {
         return 0;
     p->size = 0;
     CHILDREN(i, list) if (!state_name(i, &p->names[p->size++])) return 0;
+    p->quart = 0;
     if (p->size == 1)
         return 1;
     unsigned bits = min_bits;
@@ -175,7 +176,9 @@ static int unpack(Palette *p, unsigned t, unsigned min_bits) {
     p->bits = bits;
     p->per = 64 / bits;
     Text data = tags[FIELD(t, "data")].value;
-    unsigned n = (4096 + p->per - 1) / p->per;
+    // Calcite writes per-block biomes. Older snapshots can still use a 4x4x4 grid.
+    p->quart = p == &biomes && data.n == 8 * ((64 + p->per - 1) / p->per);
+    unsigned n = ((p->quart ? 64 : 4096) + p->per - 1) / p->per;
     if (data.n != 8 * n)
         return 0;
     for (unsigned i = 0; i < n; i++)
@@ -186,9 +189,45 @@ static int unpack(Palette *p, unsigned t, unsigned min_bits) {
 static unsigned index_at(Palette *p, unsigned i) {
     if (p->size == 1)
         return 0;
+    if (p->quart)
+        i = ((i >> 6) & 48) | ((i >> 4) & 12) | ((i >> 2) & 3);
     return (p->words[i / p->per] >> ((i % p->per) * p->bits)) & ((1u << p->bits) - 1);
 }
 
+// Minecraft 26.4 texture tint colors, in dye order.
+static unsigned glass_color(Name *name) {
+    static const Text dyes[] = {
+        (Text){TEXT("white")},      (Text){TEXT("orange")}, (Text){TEXT("magenta")},
+        (Text){TEXT("light_blue")}, (Text){TEXT("yellow")}, (Text){TEXT("lime")},
+        (Text){TEXT("pink")},       (Text){TEXT("gray")},   (Text){TEXT("light_gray")},
+        (Text){TEXT("cyan")},       (Text){TEXT("purple")}, (Text){TEXT("blue")},
+        (Text){TEXT("brown")},      (Text){TEXT("green")},  (Text){TEXT("red")},
+        (Text){TEXT("black")}};
+    static const uint32_t colors[] = {0xfff9fffe, 0xfff9801d, 0xffc74ebd, 0xff3ab3da, 0xfffed83d, 0xff80c71f,
+                                      0xfff38baa, 0xff474f52, 0xff9d9d97, 0xff169c9c, 0xff8932b8, 0xff3c44aa,
+                                      0xff835432, 0xff5e7c16, 0xffb02e26, 0xff1d1d21};
+    Text id = {name->data, name->n};
+    if (id.n < 10 || !IS(((Text){id.p, 10}), "minecraft:"))
+        return 0;
+    id.p += 10;
+    id.n -= 10;
+    for (unsigned i = 0; i < id.n; i++)
+        if (id.p[i] == '_' && i + 7 <= id.n && IS(((Text){id.p + i, 7}), "_STATE_")) {
+            id.n = i;
+            break;
+        }
+    for (unsigned i = 0; i < 16; i++) {
+        unsigned n = dyes[i].n;
+        if (id.n <= n || !equal(dyes[i], (Text){id.p, n}))
+            continue;
+        Text suffix = {id.p + n, id.n - n};
+        if (IS(suffix, "_stained_glass") || IS(suffix, "_stained_glass_pane"))
+            return colors[i];
+    }
+    return 0;
+}
+
+static uint32_t dyes_by_id[4096];
 static Name mapping[4096];
 static uint16_t slots[8192];
 static unsigned count;
@@ -211,6 +250,7 @@ static int intern(Name *biome, Name *block) {
     if (count == 4096)
         return -1;
     slots[slot] = count + 1;
+    dyes_by_id[count] = glass_color(block);
     mapping[count].n = key.n;
     for (unsigned i = 0; i < key.n; i++)
         mapping[count].data[i] = key.data[i];
@@ -223,7 +263,7 @@ typedef struct {
 } Run;
 typedef struct {
     unsigned n;
-    Run runs[192];
+    Run runs[512];
 } Column;
 static Column columns[4096];
 static unsigned sections[256];
@@ -268,26 +308,57 @@ static int prepare(unsigned n, int sky) {
     if (floor_y < -128 || floor_y > 127)
         return 0;
     layer = -1;
+    int light_layer = -1;
+    Text cap = {0};
     for (int i = 0; i < 256; i++) {
         sections[i] = 0;
         above[i] = sky ? 15 : 0;
     }
     CHILDREN(i, list) {
         unsigned sy = FIELD(i, "Y");
-        if (tags[sy].type != 1 || !FIELD(i, "block_states"))
+        if (tags[sy].type != 1)
             continue;
         int idx = (int8_t)*tags[sy].value.p - floor_y;
+        if (!FIELD(i, "block_states")) {
+            Text light = tags[FIELD(i, "SkyLight")].value;
+            if (idx > light_layer && light.n == 2048) {
+                light_layer = idx;
+                cap = light;
+            }
+            continue;
+        }
         if (idx < 0 || idx >= 255)
             return 0;
         sections[idx] = i;
         if (idx > layer)
             layer = idx;
     }
+    if (light_layer == layer + 1 && cap.n)
+        for (unsigned i = 0; i < 256; i++)
+            above[i] = (cap.p[i / 2] >> ((i & 1) * 4)) & 15;
     return layer >= 0;
 }
 
 static unsigned nibble(Text data, unsigned i, unsigned fallback) {
     return data.n == 2048 ? (data.p[i / 2] >> ((i & 1) * 4)) & 15 : fallback;
+}
+
+static int surface_only;
+static uint8_t covered[256];
+
+static int uniform_light(Text data) {
+    if (!data.n)
+        return 1;
+    if (data.n != 2048 || (data.p[0] & 15) != data.p[0] >> 4)
+        return 0;
+    uint64_t expected = 0x0101010101010101ull * data.p[0];
+    for (unsigned i = 0; i < 2048; i += 8) {
+        uint64_t value;
+        memcpy(&value, data.p + i, 8);
+        if (value != expected)
+            return 0;
+    }
+    return 1;
 }
 
 static int slice(unsigned chunk) {
@@ -298,15 +369,17 @@ static int slice(unsigned chunk) {
         return 0;
     Text sky = tags[FIELD(t, "SkyLight")].value;
     Text light = tags[FIELD(t, "BlockLight")].value;
+    int uniform = blocks.size == 1 && biomes.size == 1 && uniform_light(sky) && uniform_light(light);
     static uint32_t pairs[512];
     static uint16_t ids[512];
-    for (unsigned i = 0; i < 512; i++)
-        ids[i] = 0;
+    memset(ids, 0, sizeof ids);
     for (unsigned x = 0; x < 16; x++)
         for (unsigned z = 0; z < 16; z++) {
             unsigned col = (chunk / 4 * 16 + x) * 64 + chunk % 4 * 16 + z;
             Column *c = &columns[col];
             unsigned a = z * 16 + x;
+            if (surface_only && covered[a])
+                continue;
             for (int y = 15; y >= 0; y--) {
                 unsigned i = y * 256 + a;
                 unsigned b = index_at(&blocks, i), m = index_at(&biomes, i);
@@ -323,17 +396,52 @@ static int slice(unsigned chunk) {
                 unsigned id = ids[slot] - 1, bottom = layer * 16 + y;
                 unsigned illumination = above[a];
                 above[a] = (nibble(light, i, 0) << 4) | nibble(sky, i, above[a] & 15);
+                unsigned span = 1;
+                if (uniform && above[a] == illumination) {
+                    span = y + 1;
+                    bottom -= y;
+                    y = 0;
+                }
                 Run *last = c->n ? &c->runs[c->n - 1] : 0;
                 if (last && last->id == id && last->light == illumination) {
-                    last->height++;
+                    last->height += span;
                     last->bottom = bottom;
                 } else {
-                    if (c->n == 192)
+                    if (c->n == 512)
                         return 0;
-                    c->runs[c->n++] = (Run){id, 1, bottom, illumination};
+                    c->runs[c->n++] = (Run){id, span, bottom, illumination};
+                }
+                if (surface_only && !IS(((Text){blocks.names[b].data, blocks.names[b].n}), "AIR")) {
+                    Run *top = &c->runs[c->n - 1];
+                    top->height += top->bottom;
+                    top->bottom = 0;
+                    covered[a] = 1;
+                    break;
                 }
             }
         }
     layer--;
-    return 1;
+    return uniform ? 1 : 4;
+}
+
+static void tint(unsigned chunk, unsigned first) {
+    for (unsigned b = first; b < beams.n; b++) {
+        Beam *beam = &beams.items[b];
+        Column *c = &columns[(chunk / 4 * 16 + (beam->x & 15)) * 64 + chunk % 4 * 16 + (beam->z & 15)];
+        int colored = 0;
+        for (unsigned k = c->n; k; k--) {
+            Run r = c->runs[k - 1];
+            if (floor_y * 16 + r.bottom <= beam->y)
+                continue;
+            unsigned dye = dyes_by_id[r.id];
+            if (!dye)
+                continue;
+            if (!colored)
+                beam->color = dye;
+            else
+                for (unsigned y = 0; y < r.height && dye != beam->color; y++)
+                    beam->color = (beam->color & dye) + (((beam->color ^ dye) & 0xfefefefeu) >> 1);
+            colored = 1;
+        }
+    }
 }

@@ -7,11 +7,12 @@ static void begin_encoding(uint64_t pos, int64_t now) {
     created = now;
     saved = part = field = cell = 0;
     points = steps = modes = 1;
+    packet = dto;
+    output_limit = sizeof dto;
     end = overflow = 0;
     put(pos, 8);
     put(0, 4);
     saved = end;
-    memcpy(dto, packet, end);
 }
 
 static unsigned cell_index(unsigned i) {
@@ -30,10 +31,11 @@ static unsigned cell_index(unsigned i) {
 }
 
 static int encode_batch(uint64_t pos) {
-    unsigned from = saved;
+    packet = dto;
+    output_limit = sizeof dto;
     end = saved;
     overflow = 0;
-    unsigned budget = 40000;
+    unsigned budget = 110000;
     while (part < 5) {
         if (!field && !cell) {
             offset = end;
@@ -67,14 +69,7 @@ static int encode_batch(uint64_t pos) {
         }
         cell = previous = 0;
         if (++field == 5) {
-            unsigned len = end - offset - 4;
-            for (unsigned k = 0; k < 4; k++) {
-                uint8_t b = len >> (24 - k * 8);
-                if (offset + k < from)
-                    dto[offset + k] = b;
-                else
-                    packet[offset + k] = b;
-            }
+            length_at(offset);
             part++;
             field = 0;
         }
@@ -117,13 +112,12 @@ static int encode_batch(uint64_t pos) {
     put(0, 1);
     put(created, 8);
     put(created, 8);
-    if (overflow || end > MAX_PACKET - 13)
+    if (overflow)
         return -1;
-    memcpy(dto + from, packet + from, end - from);
+
     saved = end;
     return 1;
 pause:
-    memcpy(dto + from, packet + from, end - from);
     saved = end;
     return 0;
 }

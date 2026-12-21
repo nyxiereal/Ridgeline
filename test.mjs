@@ -206,11 +206,12 @@ call(...job)
 assert.equal(tasks.length,0)
 tick += 20n
 settings = ''
+const glass = palette('block_states', 8, [utf('minecraft:red_stained_glass')])
 const beacon = compound(tag(8,'id',utf('minecraft:beacon')),tag(3,'Levels',be(3)),
   tag(3,'x',be(-1)),tag(3,'y',be(5)),tag(3,'z',be(64)))
 data = tag(10,'',compound(tag(9,'block_entities',byte(10),be(1),beacon),
   tag(3,'yPos',be(-4)),tag(9,'sections',byte(10),be(24),...Array.from({length:24},(_,i)=>
-    compound(tag(1,'Y',byte((i-4)&255)), i%2 ? air : terrain,biome)))))
+    compound(tag(1,'Y',byte((i-4)&255)), i===6 ? glass : i%2 ? air : terrain,biome)))))
 call(end)
 call(...job)
 run()
@@ -225,7 +226,18 @@ assert(chunks.length>1)
 writeFileSync('build/multi.bin',Buffer.concat(chunks))
 const beams=sent.shift()
 assert.equal(beams.readUInt32BE(13),1)
+assert.equal(beams.readUInt32BE(beams.length-4),0xffb02e26)
 writeFileSync('build/beacon.bin',beams)
+settings = 'anti_xray = 1\n'
+tick += 20n
+call(end)
+call(...job)
+run()
+const masked = sent.shift()
+assert(masked.includes('minecraft:stone'))
+assert(!masked.includes('stained_glass'))
+assert.equal(sent.shift().readUInt32BE(13),0)
+settings = ''
 console.log('Rate limits, session close, multi-packet transfer and beacon metadata passed')
 
 // A newer request that wakes up first must yield to the older one.
@@ -247,3 +259,80 @@ assert.equal(samples,initial)
 run()
 assert.deepEqual(sent.filter(b=>b[3]===8).map(b=>b.readUInt32BE(4)),[21,22])
 console.log('FIFO order passed')
+sent.length = 0
+
+const explosion = Buffer.concat([byte(10), compound(tag(4, 'world', be(0), be(1)),
+  tag(9, 'blocks', byte(11), be(2), be(3), be(125), be(65), be(66),
+    be(3), be(131), be(65), be(69)))])
+call(explosion, 30n, 0)
+run()
+assert.equal(sent.filter(b => b[3] === 9).length, 2)
+sent.length = 0
+
+tick += 20n
+world = 'test.example:peaks/south'
+const key = 'testDexample:peaksSsouth'
+call(Buffer.concat([Buffer.from('00110003','hex'), utf(world)]))
+assert(sent.shift().includes(key))
+const mixedBiomes = palette('biomes', 8, [utf('minecraft:desert'), utf('minecraft:plains')],
+  Buffer.alloc(8, 0xaa))
+data = tag(10, '', compound(tag(3, 'yPos', be(0)), tag(9, 'sections', byte(10), be(2),
+  compound(tag(1,'Y',byte(0)), terrain, mixedBiomes),
+  compound(tag(1,'Y',byte(1)), tag(7, 'SkyLight', be(2048), Buffer.alloc(2048, 0x77))))))
+const custom = Buffer.concat([request.subarray(0,8), utf(key), request.subarray(-9)])
+call(custom)
+call(...job)
+run()
+const customSplit = sent.shift()
+assert.equal(customSplit[3], 10)
+assert(customSplit.includes('minecraft:plains'))
+assert(customSplit.includes('minecraft:desert'))
+writeFileSync('build/custom.bin',customSplit.subarray(12,-1))
+assert.equal(sent.shift()[3], 8)
+console.log('Updates across section boundaries and custom dimensions passed')
+
+tick += 20n
+world = 'minecraft:overworld'
+call(request)
+call(...job)
+run()
+assert.equal(sent.shift()[3], 10)
+assert.equal(sent.shift()[3], 8)
+const stripes = Buffer.alloc(2048)
+for (let y = 1; y < 16; y += 2) stripes.fill(0x11, y * 128, (y + 1) * 128)
+const striped = palette('block_states', 8, [utf('minecraft:stone'), utf('minecraft:air')], stripes)
+data = tag(10, '', compound(tag(3, 'yPos', be(-4)), tag(9, 'sections', byte(10), be(24),
+  ...Array.from({ length: 24 }, (_, i) => compound(tag(1, 'Y', byte((i-4)&255)), striped, biome)))))
+call(explosion, 30n, 0)
+run()
+const parts = []
+while (sent[0][3] === 10) {
+  const part = sent.shift()
+  assert.equal(part.at(-1), parts.length ? 0 : 1)
+  assert.equal(part.readUInt32BE(8), part.length - 13)
+  parts.push(part.subarray(12,-1))
+}
+assert(parts.length > 8)
+assert.equal(sent.shift()[3], 9)
+writeFileSync('build/large.bin', Buffer.concat(parts))
+sent.length = 0
+requestAt(1, 23)
+call(...tasks.shift())
+assert.equal(sent.length,4)
+call(Buffer.from('0011000500000017','hex'))
+call(...job)
+assert.equal(tasks.length,0)
+console.log('Large section transfer and mid-transfer cancellation passed')
+
+// Two more large writes wrap the byte ring. The older section still has a subscriber.
+call(explosion, 30n, 0)
+run()
+assert.equal(sent.filter(b => b[3] === 9).length, 2)
+sent.length = 0
+data = snapshot
+call(event, 15n, 0)
+run()
+assert.equal(sent.shift()[3], 10)
+assert.equal(sent.shift()[3], 9)
+assert.equal(sent.length, 0)
+console.log('Updates after cache eviction passed')
