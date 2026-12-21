@@ -62,6 +62,7 @@ class Verify {
             }
         }
 
+        if (Files.exists(Path.of("build/compressed.bin"))) verifySection("compressed", 3);
         verifySection("custom", 1);
         verifySection("multi", 24);
         verifySection("large", 384);

@@ -3,9 +3,36 @@ static uint8_t dto[MAX_PACKET];
 static unsigned saved, part, field, cell, offset, previous, points, steps, modes;
 static int64_t created;
 
+// Five terrain arrays, two 4096-byte metadata arrays, a palette and the fixed trailer.
+#define DH_ZSTD_BLOCK 4
+
+static int valid_section(const uint8_t *data, unsigned len) {
+    if (len < 33 || data[len - 21] != 3)
+        return 0;
+    unsigned mode = data[len - 20];
+    if (mode && mode != DH_ZSTD_BLOCK)
+        return 0;
+    unsigned at = 12;
+    for (unsigned i = 0; i < 8; i++) {
+        if (at > len || len - at < 4)
+            return 0;
+        unsigned n = read_be(data + at, 4);
+        at += 4;
+        if (!n || n > len - at)
+            return 0;
+        if (mode == DH_ZSTD_BLOCK) {
+            if (n < 9 || read_be(data + at, 4) != 0x28b52ffd)
+                return 0;
+        } else if ((i == 5 || i == 6) && n != 4096)
+            return 0;
+        at += n;
+    }
+    return len - at == 21;
+}
+
 static void begin_encoding(uint64_t pos, int64_t now) {
     created = now;
-    saved = part = field = cell = 0;
+    saved = part = field = cell = previous = 0;
     points = steps = modes = 1;
     packet = dto;
     output_limit = sizeof dto;
@@ -30,12 +57,11 @@ static unsigned cell_index(unsigned i) {
     }
 }
 
-static int encode_batch(uint64_t pos) {
+static int encode_batch(uint64_t pos, unsigned budget) {
     packet = dto;
     output_limit = sizeof dto;
     end = saved;
     overflow = 0;
-    unsigned budget = 110000;
     while (part < 5) {
         if (!field && !cell) {
             offset = end;
@@ -70,6 +96,7 @@ static int encode_batch(uint64_t pos) {
         cell = previous = 0;
         if (++field == 5) {
             length_at(offset);
+            saved = end;
             part++;
             field = 0;
         }
@@ -115,6 +142,11 @@ static int encode_batch(uint64_t pos) {
     if (overflow)
         return -1;
 
+    if (!valid_section(dto, end)) {
+        // Reuse the sampled columns if a previous batch left an incomplete field.
+        begin_encoding(pos, created);
+        return 0;
+    }
     saved = end;
     return 1;
 pause:

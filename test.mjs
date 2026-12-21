@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { deflateSync, zstdDecompressSync } from 'node:zlib'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 
 const channel = 'distant_horizons:msg'
 let world = 'minecraft:overworld'
@@ -36,6 +38,9 @@ let data = snapshot, settings = ''
 
 const host = {
   log() {},
+  server_players() { return 0 },
+  async_file() { return -1 },
+  async_result() { return -1 },
   channel_register(ctx, p, n, mask) {
     assert.equal(memory(p, n).toString(), channel)
     assert.equal(mask, 16)
@@ -98,8 +103,9 @@ const host = {
   },
   task_cancel() { tasks.length = 0 }
 }
-const { instance: { exports: wasm } } = await WebAssembly.instantiate(
-  readFileSync('build/ridgeline.wasm'), { calcite_v1: host })
+const module = await WebAssembly.compile(readFileSync('build/ridgeline.wasm'))
+const instantiate = () => new WebAssembly.Instance(module, { calcite_v1: host }).exports
+let wasm = instantiate()
 assert.equal(wasm.calcite_v1_on_load(0n), 0)
 function call(data, target = 0n, kind = 3) {
   input = data
@@ -336,3 +342,367 @@ assert.equal(sent.shift()[3], 10)
 assert.equal(sent.shift()[3], 9)
 assert.equal(sent.length, 0)
 console.log('Updates after cache eviction passed')
+
+// DH fills both queues on reconnect. A zero timestamp still belongs to sync.
+tick += 20n
+settings = 'requests_per_second = 1\n'
+requestAt(1, 31)
+const syncAt = (id, timestamp) => {
+  const b = Buffer.from(sync)
+  b.writeUInt32BE(id, 4)
+  b.writeBigUInt64BE(timestamp, b.length - 8)
+  call(b)
+  call(...job)
+}
+syncAt(32, 0n)
+assert.equal(sent.length, 0)
+assert.equal(tasks.length, 2)
+tick += 20n
+requestAt(2, 33)
+syncAt(34, 1n)
+assert.deepEqual(sent.splice(0).map(b => [b[3], b.readUInt32BE(4), b.readUInt32BE(8)]),
+  [[6, 33, 0], [6, 34, 0]])
+run()
+assert.deepEqual(sent.filter(b => b[3] === 8).map(b => b.readUInt32BE(4)).sort((a, b) => a - b), [31, 32])
+console.log('Independent generation and sync limits passed')
+
+sent.length = 0
+tickets.length = 0
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+settings = 'radius = 256\nslices_per_tick = 96\n'
+call(config)
+assert.equal(sent.shift().readUInt32BE(5), 256)
+call(request)
+call(...job)
+pending = true
+call(...tasks.shift())
+assert.equal(tickets.length, 16)
+pending = false
+for (let i = 0; i < 4; i++) {
+  const start = samples
+  tick++
+  call(...tasks.shift())
+  assert.equal(samples - start, 4)
+}
+run()
+assert.deepEqual(sent.shift(), split)
+assert.equal(sent.shift()[3], 8)
+
+tick += 20n
+tickets.length = 0
+pending = true
+requestAt(1, 41)
+requestAt(2, 42)
+call(...tasks.shift())
+call(...tasks.shift())
+assert.equal(new Set(tickets.map(pair => pair.join(','))).size, 32)
+pending = false
+run()
+assert.deepEqual(sent.filter(b => b[3] === 8).map(b => b.readUInt32BE(4)), [41, 42])
+console.log('Batched snapshots, identical terrain and prefetch order passed')
+
+sent.length = 0
+tick += 20n
+requestAt(63, 51)
+requestAt(64, 52)
+assert.equal(tasks.length, 1)
+assert.equal(sent.length, 1)
+assert.equal(sent[0][3], 6)
+assert.equal(sent[0].readUInt32BE(4), 52)
+assert.equal(sent[0].readUInt32BE(8), 1)
+call(Buffer.from('001100010000','hex'))
+call(...job)
+assert.equal(tasks.length, 0)
+console.log('256-chunk section center limit passed')
+
+let callback, result, writeCallback
+const operations = []
+const operation = Buffer.alloc(8)
+operation.writeBigUInt64LE(55n)
+host.async_file = (ctx, op, p, n, data, len, target, out) => {
+  assert.equal(memory(p, n).toString(), 'baked/0000001fffffff06')
+  operations.push(op)
+  if (op === 0) callback = BigInt(target)
+  if (op === 1) {
+    assert.deepEqual(memory(data, len), baked)
+    writeCallback = BigInt(target)
+  }
+  operation.copy(memory(out, 8))
+  return 0
+}
+host.async_result = (ctx, op, p, n) => {
+  assert.equal(op, 55n)
+  return result.copy(memory(p, n))
+}
+settings += 'baked_overworld = 1\n'
+const baked = split.subarray(12, -1)
+for (const mode of ['hit', 'old', 'missing', 'wrong position', 'bad length', 'bad frame', 'bad dates', 'edit', 'timeout', 'cancel']) {
+  sent.length = 0
+  wasm = instantiate()
+  assert.equal(wasm.calcite_v1_on_load(0n), 0)
+  const start = samples
+  operations.length = 0
+  callback = undefined
+  call(request)
+  call(...job)
+  call(...tasks.shift())
+  assert.notEqual(callback, undefined)
+  result = Buffer.concat([byte(10), compound(tag(1, 'ok', byte(1)), tag(7, 'data', be(baked.length), baked))])
+  if (mode === 'missing') result = Buffer.alloc(0)
+  if (mode === 'bad frame') result[result.length - 21] = 4
+  if (mode === 'bad length') result.writeUInt32BE(0xffffffff, 18 + 12)
+  if (mode === 'wrong position') result[18] ^= 1
+  if (mode === 'old') {
+    result.writeBigUInt64BE(1n, result.length - 17)
+    result.writeBigUInt64BE(1n, result.length - 9)
+  }
+  if (mode === 'bad dates') result.writeBigUInt64BE(1n, result.length - 9)
+  if (mode === 'edit') call(event, 15n, 0)
+  if (mode === 'cancel') {
+    call(Buffer.from('0011000512345678','hex'))
+    call(...job)
+  }
+  if (mode !== 'timeout') call(operation, callback, 6)
+  run()
+  if (mode === 'cancel') {
+    assert.equal(sent.length, 0)
+    continue
+  }
+  const hit = mode === 'hit' || mode === 'old'
+  assert.equal(samples === start, hit, mode)
+  assert.deepEqual(operations, hit ? [0] : mode === 'edit' ? [0, 3] : [0, 1])
+  const expected = Buffer.from(split)
+  if (mode === 'old') result.copy(expected, expected.length - 17, result.length - 17, result.length - 1)
+  assert.deepEqual(sent.shift(), expected)
+  assert.equal(sent.shift()[3], 8)
+  if (mode === 'missing') {
+    call(event, 15n, 0)
+    call(operation, writeCallback, 6)
+    assert.deepEqual(operations, [0, 1, 3, 3])
+    run()
+  }
+}
+console.log('Persistent cache, live fallback, invalidation and cancellation passed')
+
+// Build the same section through the Anvil reader and compare every byte except its two dates.
+if (process.argv.includes('--bake')) {
+  const dir = mkdtempSync('build/bake-')
+  try {
+    const file = dir + '/r.-1.0.mca'
+    const region = Buffer.alloc(18 * 4096)
+    for (let k = 0; k < 16; k++) {
+      const x = -4 + (k >> 2), z = 4 + k % 4
+      const chunk = deflateSync(Buffer.concat([snapshot.subarray(0, -1), tag(3, 'xPos', be(x)),
+        tag(3, 'zPos', be(z)), tag(8, 'status', utf('minecraft:full')), byte(0)]))
+      assert(chunk.length + 5 <= 4096)
+      region.writeUInt32BE((k + 2) * 256 + 1, (z * 32 + (x & 31)) * 4)
+      Buffer.concat([be(chunk.length + 1), byte(2), chunk]).copy(region, (k + 2) * 4096)
+    }
+    writeFileSync(file, region.subarray(0, 17 * 4096))
+    assert.equal(execFileSync('build/bake', [dir, file]).toString().trim(), '0 r.-1.0.mca')
+    writeFileSync(file, region)
+    assert.equal(execFileSync('build/bake', [dir, file]).toString().trim(), '1 r.-1.0.mca')
+    const actual = readFileSync(dir + '/0000001fffffff06')
+    assert.equal(actual.at(-20), 4)
+    assert(actual.length < baked.length)
+    let at = 12
+    const raw = [actual.subarray(0, at)]
+    for (let i = 0; i < 8; i++) {
+      const n = actual.readUInt32BE(at)
+      const bytes = zstdDecompressSync(actual.subarray(at + 4, at + 4 + n))
+      raw.push(be(bytes.length), bytes)
+      at += 4 + n
+    }
+    const trailer = Buffer.from(actual.subarray(at, -16))
+    trailer[1] = 0
+    assert.deepEqual(Buffer.concat([...raw, trailer]), baked.subarray(0, -16))
+    writeFileSync('build/compressed.bin', actual)
+    console.log('Anvil and live terrain match. Incomplete sections skipped.')
+  } finally {
+    rmSync(dir, {recursive: true})
+  }
+}
+
+// A fresh server can acknowledge a current client directly from the persistent cache.
+for (const packed of process.argv.includes('--bake') ? [false, true] : [false]) {
+  const section = packed ? readFileSync('build/compressed.bin') : Buffer.from(baked)
+  section.writeBigUInt64BE(1n, section.length - 16)
+  section.writeBigUInt64BE(1n, section.length - 8)
+  operations.length = sent.length = 0
+  wasm = instantiate()
+  assert.equal(wasm.calcite_v1_on_load(0n), 0)
+  const before = samples
+  syncAt(61, 1n)
+  call(...tasks.shift())
+  result = Buffer.concat([byte(10), compound(tag(1, 'ok', byte(1)), tag(7, 'data', be(section.length), section))])
+  call(operation, callback, 6)
+  run()
+  assert.equal(sent.shift().toString('hex'), '001100080000003d00')
+  syncAt(62, 0n)
+  run()
+  assert.deepEqual(sent.shift().subarray(12, -1), section)
+  assert.equal(sent.shift()[3], 8)
+  assert.equal(samples, before)
+  assert.deepEqual(operations, [0])
+}
+console.log('Persistent sync skips current clients and sends older clients the cached section')
+
+settings = 'baked_overworld = 1\nrequests_per_second = 64\nradius = 256\n'
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+sent.length = 0
+call(config)
+const limits = sent.shift()
+assert.equal(limits.readUInt32BE(21), 64)
+assert.equal(limits.readUInt32BE(31), 24)
+assert.equal(limits.readUInt32BE(35), 4)
+operations.length = 0
+for (let id = 1; id <= 5; id++) {
+  const b = Buffer.from(request)
+  b.writeUInt32BE(id, 4)
+  call(b)
+  call(...job)
+}
+for (let i = 0; i < 5; i++) call(...tasks.shift())
+assert.equal(operations.length, 4)
+tick++
+for (let i = 0; i < 5; i++) call(...tasks.shift())
+assert.equal(operations.length, 5)
+call(Buffer.from('001100010000','hex'))
+call(...job)
+assert.equal(tasks.length, 0)
+console.log('Generation, sync and per-tick disk budgets passed')
+
+// A burst spends both credits. Ten ticks later exactly one request fits again.
+settings = 'requests_per_second = 2\n'
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+sent.length = 0
+for (const id of [1, 2]) {
+  requestAt(1, id)
+  call(Buffer.concat([Buffer.from('00110005', 'hex'), be(id)]))
+  call(...job)
+}
+tick += 9n
+requestAt(1, 3)
+assert.equal(sent.shift().readUInt32BE(8), 0)
+tick++
+requestAt(1, 4)
+assert.equal(tasks.length, 1)
+requestAt(2, 5)
+assert.equal(sent.shift().readUInt32BE(8), 0)
+assert.equal(sent.length, 0)
+run()
+assert.equal(sent.at(-1).readUInt32BE(4), 4)
+console.log('Per-tick request refill passed')
+
+const flight = 0x464c5954n
+let playerX = -1, dimension = 1n, scheduled = false, reports = 0
+const schedulePlayer = host.task_schedule
+host.task_schedule = (ctx, owner, player, delay, period, id, ...args) => {
+  if (owner === 1) return schedulePlayer(ctx, owner, player, delay, period, id, ...args)
+  assert.deepEqual([owner, player, delay, period, BigInt(id)], [0, 0n, 1, 1, flight])
+  scheduled = true
+}
+host.server_players = (ctx, p) => {
+  const record = memory(p, 88).fill(0)
+  record.writeBigUInt64LE(dimension, 8)
+  record.writeDoubleLE(playerX, 32)
+  record.writeDoubleLE(5.5, 48)
+  return 88
+}
+host.async_file = (ctx, op, p, n, data, len, target, out) => {
+  assert.equal(memory(p, n).toString(), op ? 'flight' : 'route')
+  if (op) {
+    reports++
+    assert.equal(memory(data, len).readUInt32BE(8), 256)
+    assert.equal(memory(data, len).readInt32BE(16), playerX)
+    assert.equal(memory(data, len).readInt32BE(20), 5)
+  } else assert.equal(BigInt(target), flight)
+  operation.copy(memory(out, 8))
+  return 0
+}
+settings = 'baked_overworld = 1\nflight_prefetch = 1\nradius = 256\n'
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+assert(scheduled)
+tickets.length = 0
+const follow = () => call(Buffer.alloc(0), flight, 2)
+function route(stamp) {
+  const words = [stamp, 0n, 0x5006n, 0xfffffff06n, 6n, 0x106n, 0x206n, 0x306n]
+  const bytes = Buffer.alloc(words.length * 8)
+  words.forEach((v, i) => bytes.writeBigUInt64BE(v, i * 8))
+  result = Buffer.concat([byte(10), compound(tag(1, 'ok', byte(1)), tag(7, 'data', be(bytes.length), bytes))])
+  call(operation, flight, 6)
+}
+follow()
+route(1234560000n)
+tick += 4n
+follow()
+assert.equal(tickets.length, 0)
+route(1234567890n)
+tick++
+follow()
+assert.equal(tickets.length, 64)
+assert.deepEqual(tickets[0], [-64, 0])
+playerX = 9000
+tick++
+follow()
+assert.equal(tickets.length, 64)
+console.log('Flight radius, timestamp, per-tick limit and teleport passed')
+
+playerX = -1
+requestAt(1, 7)
+const dropped = tasks.shift()
+assert(dropped)
+tick += 10n
+follow()
+assert.deepEqual(tasks.shift(), dropped)
+tick += 4n
+follow()
+assert.equal(tasks.length, 0)
+dimension = 2n
+tick += 4n
+follow()
+assert.equal(tickets.length, 64)
+console.log('Lost player task rescheduled once')
+
+// Drop the callback after the first chunk. A retry must sample that chunk again.
+const flightFiles = host.async_file
+host.async_file = (ctx, op, p, n, ...rest) =>
+  memory(p, n).toString().startsWith('baked/') ? -1 : flightFiles(ctx, op, p, n, ...rest)
+dimension = 1n
+tasks.length = sent.length = 0
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+call(request)
+call(...job)
+tick++
+const firstSample = samples
+call(...tasks.shift())
+assert.equal(samples, firstSample + 1)
+tasks.shift()
+tick += 10n
+follow()
+run()
+assert.equal(samples, firstSample + 17)
+assert.deepEqual(sent.shift(), split)
+console.log('Interrupted sample restarted with a clean encoder')
+
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+follow()
+const beforeIdle = reports
+const emptyRoute = Buffer.alloc(8)
+emptyRoute.writeBigUInt64BE(1234567890n)
+result = Buffer.concat([byte(10), compound(tag(1, 'ok', byte(1)), tag(7, 'data', be(8), emptyRoute))])
+call(operation, flight, 6)
+tick += 600n
+follow()
+assert.equal(reports, beforeIdle)
+playerX += 64
+tick += 4n
+follow()
+assert.equal(reports, beforeIdle + 1)
+console.log('Idle planner sleeps and wakes on movement')

@@ -11,7 +11,8 @@
 #define CACHE 128
 #define ARENA (16u << 20)
 #define WATCHERS 32
-#define JOBS 16
+#define JOBS 80
+#define FILE_LIMIT (1u << 20)
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
 static const char channel[] = "distant_horizons:msg";
@@ -103,14 +104,15 @@ typedef struct {
     uint32_t future;
     unsigned type, len;
     uint8_t level[150];
+    uint8_t sync;
 } Job;
 
 typedef struct {
-    unsigned radius, rate, ttl, generation, updates, slices, mask;
+    unsigned radius, rate, ttl, generation, updates, slices, mask, baked, flight;
 } Config;
 
 static const char defaults[] = "radius = 64\nrequests_per_second = 2\ncache_seconds = 120\n"
-                               "generation = 1\nupdates = 1\nslices_per_tick = 24\nanti_xray = 0\n";
+                               "generation = 1\nupdates = 1\nslices_per_tick = 24\nanti_xray = 0\nbaked_overworld = 0\nflight_prefetch = 0\n";
 
 static unsigned option(Text file, Text key, unsigned fallback, unsigned min, unsigned max) {
     for (unsigned i = 0; i < file.n;) {
@@ -148,12 +150,14 @@ static Config config(uint64_t ctx) {
     Text file = {data, n > 0 && n <= 4096 ? n : 0};
 #define OPT(key, d, lo, hi) option(file, (Text){TEXT(key)}, d, lo, hi)
     return (Config){OPT("radius", 64, 4, 512),
-                    OPT("requests_per_second", 2, 1, 20),
+                    OPT("requests_per_second", 2, 1, 64),
                     OPT("cache_seconds", 120, 1, 3600),
                     OPT("generation", 1, 0, 1),
                     OPT("updates", 1, 0, 1),
-                    OPT("slices_per_tick", 24, 1, 24),
-                    OPT("anti_xray", 0, 0, 1)};
+                    OPT("slices_per_tick", 24, 1, 96),
+                    OPT("anti_xray", 0, 0, 1),
+                    OPT("baked_overworld", 0, 0, 1),
+                    OPT("flight_prefetch", 0, 0, 1)};
 }
 
 static void reject(uint64_t ctx, uint64_t conn, uint32_t future, unsigned reason) {
@@ -203,6 +207,10 @@ static void normalize(uint8_t *level, unsigned len) {
             level[i] = level[i] == '.' ? 'D' : 'S';
 }
 
+static unsigned sync_rate(Config c) {
+    return c.baked && c.rate > 4 ? 4 : c.rate;
+}
+
 static void receive(uint64_t ctx, const uint8_t *p, unsigned n) {
     if (n < 4 || read_be(p, 2) != 17)
         return;
@@ -219,8 +227,8 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n) {
         put(c.updates, 1);
         put(c.radius, 4);
         put(1, 1);
-        put(c.radius, 4);
-        put(c.rate, 4);
+        put(c.baked && !c.mask && c.radius > 24 ? 24 : c.radius, 4);
+        put(sync_rate(c), 4);
         put(0, 4);
         send(ctx, CURRENT);
     } else if (type == INIT && n >= 6 && read_be(p + 4, 2) == n - 6 && valid_level(p + 6, n - 6, 0)) {
@@ -248,6 +256,7 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n) {
                 reject(ctx, CURRENT, j.future, (j.pos & 255) > 6 ? 3 : 2);
                 return;
             }
+            j.sync = sync;
             if (sync)
                 j.timestamp = read_be(p + 19 + j.len, 8);
             memcpy(j.level, p + 10, j.len);
@@ -265,7 +274,7 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n) {
 typedef struct {
     uint64_t world, pos, watchers[WATCHERS];
     unsigned next, len;
-    int64_t time;
+    int64_t time, cached_at;
     Beams beams;
     unsigned base, mask, refresh;
     uint64_t version;
@@ -276,15 +285,16 @@ static uint8_t arena[ARENA];
 static uint64_t revision;
 
 // Entries share a circular buffer so small sections consume only their actual size.
-static Entry *store(uint64_t world, uint64_t pos) {
-    if (head + saved > ARENA)
+static Entry *store(uint64_t world, uint64_t pos, const uint8_t *data, unsigned len,
+                    int64_t timestamp, unsigned mask, const Beams *metadata) {
+    if (head + len > ARENA)
         head = 0;
     Entry *e = 0;
     for (unsigned i = 0; i < CACHE; i++) {
         Entry *entry = &cache[i];
         if (entry->world == world && entry->pos == pos)
             e = entry;
-        if (entry->base < head + saved && head < entry->base + entry->len)
+        if (entry->base < head + len && head < entry->base + entry->len)
             entry->len = 0;
     }
     if (!e) {
@@ -293,23 +303,27 @@ static Entry *store(uint64_t world, uint64_t pos) {
             refresh_count--;
         memset(e, 0, sizeof *e);
     }
+    e->len = 0;
     e->world = world;
     e->pos = pos;
-    e->time = created;
-    e->mask = surface_only;
+    e->time = e->cached_at = timestamp;
+    e->mask = mask;
     e->version = ++revision;
     e->base = head;
-    e->len = saved;
-    e->beams = beams;
-    memcpy(arena + head, dto, saved);
-    head += saved;
+    if (metadata)
+        e->beams = *metadata;
+    else
+        e->beams.n = 0;
+    memcpy(arena + head, data, len);
+    head += len;
+    e->len = len;
     return e;
 }
 typedef struct {
     Job job;
-    uint64_t world, task, order, version;
-    unsigned offset, started;
-    int64_t deadline;
+    uint64_t world, task, order, version, file;
+    unsigned offset, started, prefetched, checked;
+    int64_t deadline, file_deadline, retry, last_run;
 } Pending;
 static Pending queue[JOBS];
 static uint64_t serial;
@@ -330,7 +344,14 @@ static int eligible(uint64_t ctx, uint64_t player, uint64_t world, uint64_t pos,
            __builtin_fabs(loc.x - x - 32) <= radius * 16 && __builtin_fabs(loc.z - z - 32) <= radius * 16;
 }
 
-static int deliver(uint64_t ctx, uint64_t conn, Pending *q, Entry *e) {
+static int deliver(uint64_t ctx, uint64_t conn, Pending *q, Entry *e, int64_t tick) {
+    // Limit bursts when a batch of disk reads finishes together.
+    static int64_t sent_tick = -1;
+    static unsigned remaining;
+    if (tick != sent_tick) {
+        sent_tick = tick;
+        remaining = 2u << 20;
+    }
     Job *j = &q->job;
     if (q->version != e->version) {
         q->offset = 0;
@@ -357,6 +378,9 @@ static int deliver(uint64_t ctx, uint64_t conn, Pending *q, Entry *e) {
         unsigned n = e->len - offset;
         if (n > 131072)
             n = 131072;
+        if (n > remaining)
+            return 0;
+        remaining -= n;
         start(SPLIT);
         put(id, 4);
         put(n, 4);
@@ -402,28 +426,44 @@ static int schedule(uint64_t ctx, unsigned index, unsigned delay) {
                                     (uint8_t *)&q->job, sizeof(Job), &q->task);
 }
 
-// Limit both cached and uncached requests. Keep separate sync and generation windows.
+// DH sends requests in bursts. Refill each player's two buckets every tick.
 static int allow(uint64_t player, int64_t tick, unsigned rate, int sync) {
-    static struct {
+    typedef struct {
         uint64_t player;
         int64_t tick;
-        unsigned used[2];
-    } windows[256];
+        unsigned credit;
+    } Bucket;
+    static Bucket buckets[2][256];
     unsigned slot = (unsigned)player % 256;
+    Bucket *free = NULL;
     for (unsigned i = 0; i < 256; i++, slot = (slot + 1) % 256) {
-        if (!windows[slot].player || tick - windows[slot].tick >= 20) {
-            windows[slot].player = player;
-            windows[slot].tick = tick;
-            windows[slot].used[0] = windows[slot].used[1] = 0;
-        }
-        if (windows[slot].player == player) {
-            if (windows[slot].used[sync] >= rate)
+        Bucket *b = &buckets[sync][slot];
+        if (b->player == player) {
+            unsigned elapsed = tick - b->tick >= 20 ? 20 : (unsigned)(tick - b->tick);
+            b->tick = tick;
+            b->credit += elapsed * rate;
+            if (b->credit > rate * 20)
+                b->credit = rate * 20;
+            if (b->credit < 20)
                 return 0;
-            windows[slot].used[sync]++;
+            b->credit -= 20;
             return 1;
         }
+        if (!b->player) {
+            free = b;
+            break;
+        }
+        if (!free && tick - b->tick >= 20)
+            free = b;
     }
-    return 0;
+    if (!free)
+        return 0;
+    *free = (Bucket){player, tick, (rate - 1) * 20};
+    return 1;
+}
+
+static int disk_enabled(Config c, Job *j) {
+    return c.baked && !c.mask && IS(((Text){j->level, j->len}), "minecraft:overworld");
 }
 
 static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
@@ -449,7 +489,7 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
         }
         if (j->type == UPDATE && q->world == world && q->job.pos == j->pos)
             return;
-        if (q->job.type == REQUEST)
+        if (q->job.type == REQUEST && q->job.sync == j->sync)
             owned++;
         if (q->job.future == j->future && q->job.type != UPDATE) {
             if (j->type == CANCEL) {
@@ -474,17 +514,20 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
             reject(ctx, conn, j->future, 1);
         return;
     }
-    if (free_slot == JOBS || (j->type == REQUEST && owned >= c.rate) ||
-        (j->type == REQUEST && !allow(j->player, tick, c.rate, j->timestamp != 0))) {
+    unsigned rate = j->sync ? sync_rate(c) : c.rate;
+    if (free_slot == JOBS || (j->type == REQUEST && owned >= rate) ||
+        (j->type == REQUEST && !allow(j->player, tick, rate, j->sync))) {
         if (j->type == REQUEST)
             reject(ctx, conn, j->future, 0);
         return;
     }
     Pending *q = &queue[free_slot];
     q->job = *j;
-    q->started = q->offset = q->version = 0;
+    q->retry = q->file = q->checked = 0;
+    q->started = q->prefetched = q->offset = q->version = 0;
     q->world = world;
     q->order = ++serial;
+    q->last_run = tick;
     q->deadline = tick + JOBS * 600;
     if (schedule(ctx, free_slot, j->type == UPDATE ? 5 : 1)) {
         finish(free_slot);
@@ -493,14 +536,27 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
     }
 }
 
-// One ticket covers a chunk for 100 ticks. Ask for the next chunk before
-// finishing the current one, so generation overlaps snapshot processing.
-static int progress(uint64_t ctx, Pending *q, Config c, int64_t now) {
-    Job *j = &q->job;
-    if (encoding) {
-        MARK("encoding");
-        return encode_batch(j->pos);
+static int request_chunks(uint64_t ctx, Pending *q, Config c, unsigned first) {
+    int x = coordinate(q->job.pos >> 8) * 64, z = coordinate(q->job.pos >> 36) * 64;
+    int32_t y;
+    MARK("ticket request");
+    unsigned ahead = 4 * ((c.slices + 23) / 24);
+    for (unsigned k = first; k < 16 && k < first + ahead; k++) {
+        int bx = x + (k / 4) * 16, bz = z + (k % 4) * 16;
+        if (calcite_v1_terrain_top_y(ctx, q->world, bx, bz, CALCITE_V1_HEIGHTMAP_WORLD_SURFACE, &y) ==
+            CALCITE_V1_STATUS_PENDING) {
+            int rc = calcite_v1_terrain_request(ctx, q->world, bx, bz);
+            if (rc == CALCITE_V1_STATUS_BUDGET_EXCEEDED)
+                break;
+            if (rc && rc != CALCITE_V1_STATUS_PENDING)
+                return -1;
+        }
     }
+    return 0;
+}
+
+static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices, unsigned *work) {
+    Job *j = &q->job;
     int x = coordinate(j->pos >> 8) * 64, z = coordinate(j->pos >> 36) * 64;
     static unsigned first_beam;
     if (!reading) {
@@ -510,19 +566,7 @@ static int progress(uint64_t ctx, Pending *q, Config c, int64_t now) {
         int status =
             calcite_v1_terrain_top_y(ctx, q->world, cx * 16, cz * 16, CALCITE_V1_HEIGHTMAP_WORLD_SURFACE, &y);
         if (status == CALCITE_V1_STATUS_PENDING && c.generation) {
-            MARK("ticket request");
-            for (unsigned k = chunk; k < 16 && k < chunk + 4; k++) {
-                int bx = x + (k / 4) * 16, bz = z + (k % 4) * 16;
-                if (calcite_v1_terrain_top_y(ctx, q->world, bx, bz, CALCITE_V1_HEIGHTMAP_WORLD_SURFACE, &y) ==
-                    CALCITE_V1_STATUS_PENDING) {
-                    int rc = calcite_v1_terrain_request(ctx, q->world, bx, bz);
-                    if (rc == CALCITE_V1_STATUS_BUDGET_EXCEEDED)
-                        break;
-                    if (rc && rc != CALCITE_V1_STATUS_PENDING)
-                        return -1;
-                }
-            }
-            return 0;
+            return request_chunks(ctx, q, c, chunk);
         }
         if (status)
             return -1;
@@ -550,28 +594,161 @@ static int progress(uint64_t ctx, Pending *q, Config c, int64_t now) {
             return 0;
     }
     MARK("sample slices");
-    unsigned work = 0;
-    for (unsigned i = 0; i < c.slices && layer >= 0 && work < 60; i++) {
+    while (layer >= 0 && *slices && *work) {
         int cost = slice(chunk);
         if (!cost)
             return -1;
-        work += cost;
+        (*slices)--;
+        *work = (unsigned)cost < *work ? *work - cost : 0;
     }
     if (layer < 0) {
         tint(chunk, first_beam);
         reading = 0;
-        if (++chunk == 16) {
-            begin_encoding(j->pos, now);
+        chunk++;
+        return 1;
+    }
+    return 0;
+}
+
+static int progress(uint64_t ctx, Pending *q, Config c, int64_t now) {
+    if (encoding) {
+        MARK("encoding");
+        return encode_batch(q->job.pos, 110000 * ((c.slices + 23) / 24));
+    }
+    // Bound snapshot reads as well as slice work, even in short dimensions.
+    unsigned slices = c.slices, work = slices > 24 ? slices * 5 / 2 : 60;
+    unsigned reads = (slices + 23) / 24;
+    while (reads-- && slices && work) {
+        int result = sample_chunk(ctx, q, c, &slices, &work);
+        if (result <= 0)
+            return result;
+        if (chunk == 16) {
+            begin_encoding(q->job.pos, now);
             encoding = 1;
+            break;
         }
     }
     return 0;
+}
+
+// Collisions only force a live read. Remember edits even after the byte cache wraps.
+static uint32_t edited[256][8];
+
+static int needs_live(uint64_t pos) {
+    unsigned x = (pos >> 8) & 255, z = (pos >> 36) & 255;
+    return edited[x][z / 32] & (1u << (z % 32));
+}
+
+static int file_op(uint64_t ctx, uint64_t pos, unsigned action, unsigned callback, uint64_t *op) {
+    uint8_t path[23] = "baked/";
+    for (unsigned k = 0; k < 16; k++)
+        path[6 + k] = "0123456789abcdef"[(pos >> (60 - 4 * k)) & 15];
+    unsigned size = action == CALCITE_V1_FILE_OP_WRITE ? saved : 0;
+    return calcite_v1_async_file(ctx, action, path, 22, size ? dto : NULL, size, callback, op);
+}
+
+static void remove_file(uint64_t ctx, uint64_t pos) {
+    uint64_t op;
+    if (file_op(ctx, pos, CALCITE_V1_FILE_OP_DELETE, UINT32_MAX, &op))
+        calcite_v1_log(ctx, CALCITE_V1_LOG_LEVEL_WARN, TEXT("Could not queue terrain cache invalidation"));
+}
+
+// File workers can finish an older write after a block edit has deleted the file.
+static struct { uint64_t op, pos; } writes[8];
+
+static void save_file(uint64_t ctx, uint64_t pos) {
+    if (beams.n || saved > FILE_LIMIT || needs_live(pos))
+        return;
+    for (unsigned i = 0; i < 8; i++) {
+        if (writes[i].op)
+            continue;
+        uint64_t op;
+        if (!file_op(ctx, pos, CALCITE_V1_FILE_OP_WRITE, JOBS + i, &op)) {
+            writes[i].pos = pos;
+            writes[i].op = op;
+        }
+        return;
+    }
+}
+
+static int lookup(uint64_t ctx, Pending *q, unsigned i, int64_t tick) {
+    static int64_t last = -1;
+    static unsigned reads;
+    if (last != tick) {
+        reads = 0;
+        last = tick;
+    }
+    if (reads >= 4)
+        return 1;
+    reads++;
+    q->checked = 1;
+    uint64_t op;
+    if (file_op(ctx, q->job.pos, CALCITE_V1_FILE_OP_READ, i, &op))
+        return 0;
+    q->file = op;
+    q->file_deadline = tick + 20;
+    q->retry = tick + 12;
+    return 1;
+}
+
+static Text file_result(uint64_t ctx, uint64_t op, uint8_t *result, unsigned cap) {
+    // The host returns an unnamed NBT compound with an ok byte and a data byte array.
+    static const uint8_t prefix[] = {10, 1, 0, 2, 'o', 'k', 1, 7, 0, 4, 'd', 'a', 't', 'a'};
+    int size = calcite_v1_async_result(ctx, op, result, cap);
+    if (size < 19 || size > (int)cap || result[size - 1] ||
+        !equal((Text){result, sizeof prefix}, (Text){prefix, sizeof prefix}) ||
+        read_be(result + 14, 4) != (unsigned)size - 19)
+        return (Text){0};
+    return (Text){result + 18, size - 19};
+}
+
+#include "flight.h"
+
+static void loaded(uint64_t ctx, unsigned i, unsigned n) {
+    uint64_t op;
+    if (n != 8 || calcite_v1_invocation_input(ctx, (uint8_t *)&op, 8) != 8 || !op)
+        return;
+    if (i >= JOBS) {
+        unsigned w = i - JOBS;
+        if (writes[w].op == op) {
+            writes[w].op = 0;
+            if (needs_live(writes[w].pos))
+                remove_file(ctx, writes[w].pos);
+        }
+        return;
+    }
+    Pending *q = &queue[i];
+    if (!q->job.player || q->file != op)
+        return;
+    q->file = 0;
+    if (needs_live(q->job.pos))
+        return;
+    static uint8_t result[FILE_LIMIT + 19];
+    Text payload = file_result(ctx, op, result, sizeof result);
+    if (!valid_section(payload.p, payload.n))
+        return;
+    const uint8_t *data = payload.p;
+    unsigned len = payload.n;
+    int64_t now;
+    uint64_t timestamp = read_be(data + len - 8, 8);
+    if (read_be(data, 8) != q->job.pos || calcite_v1_server_now_millis(ctx, &now) ||
+        !timestamp || timestamp > (uint64_t)now || read_be(data + len - 16, 8) != timestamp)
+        return;
+    for (unsigned k = 0; k < CACHE; k++)
+        if (cache[k].world == q->world && cache[k].pos == q->job.pos && cache[k].len &&
+            cache[k].time > (int64_t)timestamp)
+            return;
+    q->offset = 0;
+    Entry *e = store(q->world, q->job.pos, data, len, timestamp, 0, NULL);
+    e->cached_at = now;
+    q->version = e->version;
 }
 
 static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
     Pending *q = &queue[i];
     if (!q->job.player || q->job.player != j->player || q->job.future != j->future || q->job.pos != j->pos)
         return;
+    q->last_run = tick;
     int64_t now;
     uint64_t conn;
     if (calcite_v1_player_connection(ctx, j->player, &conn)) {
@@ -583,27 +760,45 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         !eligible(ctx, j->player, q->world, j->pos, c.radius))
         goto failed;
 
+    int disk = disk_enabled(c, j);
     if (active != i) {
         for (unsigned k = 0; k < CACHE; k++) {
             Entry *e = &cache[k];
             if (e->world == q->world && e->pos == j->pos && e->mask == c.mask && e->len &&
-                (q->version == e->version || now - e->time < c.ttl * 1000)) {
-                if (deliver(ctx, conn, q, e))
+                (q->version == e->version || now - e->cached_at < c.ttl * 1000)) {
+                if (deliver(ctx, conn, q, e, tick))
                     finish(i);
                 else if (schedule(ctx, i, 1))
                     goto failed;
                 return;
             }
         }
+        if (q->file && tick >= q->file_deadline)
+            q->file = 0;
+        // A queued miss can become a disk hit while another section is sampled.
+        int retry = c.flight && q->retry && tick >= q->retry;
+        if (q->file || ((!q->checked || retry) && disk && j->type == REQUEST &&
+                        !needs_live(j->pos) && lookup(ctx, q, i, tick))) {
+            if (schedule(ctx, i, 1))
+                goto failed;
+            return;
+        }
         if (active != JOBS) {
             uint64_t live;
             if (calcite_v1_player_connection(ctx, queue[active].job.player, &live) ||
                 tick > queue[active].deadline)
                 finish(active);
-            else if (!schedule(ctx, i, 5))
-                return;
-            else
+            else {
+                // Start loading once while the older section is still being sampled.
+                if (c.generation && c.slices > 24 && !q->prefetched) {
+                    q->prefetched = 1;
+                    if (request_chunks(ctx, q, c, 0) < 0)
+                        goto failed;
+                }
+                if (!schedule(ctx, i, c.slices > 24 ? 1 : 5))
+                    return;
                 goto failed;
+            }
         }
         // A newly arrived request must not jump ahead of a sleeping retry.
         for (unsigned k = 0; k < JOBS; k++) {
@@ -646,9 +841,11 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         }
         if (result) {
             MARK("delivery");
-            Entry *e = store(q->world, j->pos);
+            if (disk && q->checked)
+                save_file(ctx, j->pos);
+            Entry *e = store(q->world, j->pos, dto, saved, created, surface_only, &beams);
             active = JOBS;
-            if (deliver(ctx, conn, q, e))
+            if (deliver(ctx, conn, q, e, tick))
                 finish(i);
             else if (schedule(ctx, i, 1))
                 goto failed;
@@ -769,7 +966,24 @@ static void changed(uint64_t ctx, int64_t tick, unsigned n) {
         if (x >= minx && x <= maxx && z >= minz && z <= maxz)
             dirty = 1;
     }
-    int updates = config(ctx).updates;
+    Config c = config(ctx);
+    uint8_t name[150];
+    int len = c.baked ? calcite_v1_world_name(ctx, loc.world, name, sizeof name) : 0;
+    if (len > 0 && IS(((Text){name, len}), "minecraft:overworld")) {
+        if ((int64_t)(maxx - minx + 1) * (maxz - minz + 1) > 64) {
+            memset(edited, 255, sizeof edited);
+            calcite_v1_log(ctx, CALCITE_V1_LOG_LEVEL_WARN,
+                           TEXT("Large block edit bypasses disk cache. Rebuild before restarting."));
+        } else
+            for (int x = minx; x <= maxx; x++)
+                for (int z = minz; z <= maxz; z++) {
+                    edited[x & 255][(z & 255) / 32] |= 1u << (z & 31);
+                    uint64_t pos = 6 | ((uint64_t)(x & 0x0fffffff) << 8) |
+                                   ((uint64_t)(z & 0x0fffffff) << 36);
+                    remove_file(ctx, pos);
+                }
+    }
+    int updates = c.updates;
     for (unsigned k = 0; k < CACHE; k++) {
         Entry *e = &cache[k];
         int x = coordinate(e->pos >> 8), z = coordinate(e->pos >> 36);
@@ -791,6 +1005,8 @@ uint32_t calcite_v1_plugin_abi(void) { return CALCITE_V1_ABI_VERSION; }
 int32_t calcite_v1_on_load(uint64_t ctx) {
     uint64_t sub;
     int rc = calcite_v1_config_write_default(ctx, TEXT(defaults));
+    if (!rc && config(ctx).flight)
+        rc = calcite_v1_task_schedule(ctx, CALCITE_V1_TASK_OWNER_GLOBAL, 0, 1, 1, FLIGHT, NULL, 0, &sub);
     static const unsigned events[] = {CALCITE_V1_EVENT_BLOCK_BREAK, CALCITE_V1_EVENT_BLOCK_PLACE,
                                       CALCITE_V1_EVENT_PISTON_MOVE, CALCITE_V1_EVENT_FALLING_BLOCK_LAND,
                                       CALCITE_V1_EVENT_EXPLOSION};
@@ -816,6 +1032,18 @@ int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_
     int64_t tick;
     if (calcite_v1_server_tick(ctx, &tick))
         return 0;
+    if (target == FLIGHT && kind == CALCITE_V1_CALL_KIND_TASK) {
+        follow(ctx, tick);
+        return 0;
+    }
+    if (target == FLIGHT && kind == CALCITE_V1_CALL_KIND_ASYNC) {
+        read_plan(ctx, n);
+        return 0;
+    }
+    if (kind == CALCITE_V1_CALL_KIND_ASYNC && target < JOBS + 8) {
+        loaded(ctx, target, n);
+        return 0;
+    }
     if (kind == CALCITE_V1_CALL_KIND_EVENT) {
         changed(ctx, tick, n);
         return 0;
@@ -827,7 +1055,7 @@ int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_
         return 0;
     }
     Job j;
-    if (n != sizeof j || calcite_v1_invocation_input(ctx, (uint8_t *)&j, n) != (int)n || j.len > 150)
+    if (n != sizeof j || calcite_v1_invocation_input(ctx, (uint8_t *)&j, n) != (int)n || j.len > 150 || j.sync > 1)
         return 0;
     if (kind == CALCITE_V1_CALL_KIND_TASK && target >= JOB && target < JOB + JOBS) {
         step(ctx, target - JOB, &j, tick);
