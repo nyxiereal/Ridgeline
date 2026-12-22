@@ -1,5 +1,5 @@
 id = "ridgeline"
 name = "Ridgeline"
-version = "0.3.1"
+version = "0.4.0"
 api_version = "1.5"
 capabilities = ["modded_clients", "world_write", "events", "files"]

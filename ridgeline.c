@@ -12,6 +12,8 @@
 #define ARENA (16u << 20)
 #define WATCHERS 32
 #define JOBS 80
+#define BEAT 0x42454154u
+#define BEATS 4
 #define FILE_LIMIT (1u << 20)
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -58,14 +60,6 @@ static void bytes(const uint8_t *p, unsigned n) {
 static void string(const uint8_t *p, unsigned n) {
     put(n, 2);
     bytes(p, n);
-}
-
-static void varint(unsigned n) {
-    while (n >= 128) {
-        put(n | 128, 1);
-        n >>= 7;
-    }
-    put(n, 1);
 }
 
 static void length_at(unsigned offset) {
@@ -122,7 +116,7 @@ typedef struct {
 } Config;
 
 static const char defaults[] = "radius = 64\nrequests_per_second = 2\ncache_seconds = 120\n"
-                               "generation = 1\nupdates = 1\nslices_per_tick = 24\nanti_xray = 0\nbaked_overworld = 0\nflight_prefetch = 0\n";
+                               "generation = 1\nupdates = 1\nslices_per_tick = 48\nanti_xray = 0\nbaked_overworld = 0\nflight_prefetch = 0\n";
 
 static unsigned option(Text file, Text key, unsigned fallback, unsigned min, unsigned max) {
     for (unsigned i = 0; i < file.n;) {
@@ -164,7 +158,7 @@ static Config config(uint64_t ctx) {
                     OPT("cache_seconds", 120, 1, 3600),
                     OPT("generation", 1, 0, 1),
                     OPT("updates", 1, 0, 1),
-                    OPT("slices_per_tick", 24, 1, 96),
+                    OPT("slices_per_tick", 48, 1, 96),
                     OPT("anti_xray", 0, 0, 1),
                     OPT("baked_overworld", 0, 0, 1),
                     OPT("flight_prefetch", 0, 0, 1)};
@@ -360,13 +354,14 @@ static Entry *store(uint64_t world, uint64_t pos, const uint8_t *data, unsigned 
 typedef struct {
     Job job;
     uint64_t world, task, order, version, file;
-    unsigned offset, started, prefetched, checked;
-    int64_t deadline, file_deadline, retry, last_run;
+    unsigned offset, started, checked, ready, missing, fewest;
+    int64_t deadline, file_deadline, retry, last_run, due, task_due, stalled, polled;
 } Pending;
+#define UNCHECKED 17 // More chunks than a section has
+#define STALL_LIMIT 600 // Ticks without a new chunk before a section fails
 static Pending queue[JOBS];
 static uint64_t serial;
 static unsigned active = JOBS, chunk;
-static int64_t last_step = -1;
 static int reading, encoding, dirty;
 // An interrupted WASM call can leave persistent memory between two writes.
 static volatile int sampling;
@@ -454,16 +449,32 @@ static int deliver(uint64_t ctx, uint64_t conn, Pending *q, Entry *e, int64_t ti
     return 1;
 }
 
-static void finish(unsigned index) {
+static void cancel_task(uint64_t ctx, Pending *q) {
+    if (q->task)
+        calcite_v1_task_cancel(ctx, q->task);
+    q->task = 0;
+}
+
+static void finish(uint64_t ctx, unsigned index) {
+    cancel_task(ctx, &queue[index]);
     queue[index].job.player = 0;
     if (active == index)
         active = JOBS;
 }
 
-static int schedule(uint64_t ctx, unsigned index, unsigned delay) {
+static int schedule(uint64_t ctx, unsigned index, unsigned delay, int64_t tick) {
     Pending *q = &queue[index];
-    return calcite_v1_task_schedule(ctx, CALCITE_V1_TASK_OWNER_PLAYER, q->job.player, delay, 0, JOB + index,
-                                    (uint8_t *)&q->job, sizeof(Job), &q->task);
+    q->due = tick + delay;
+    // Keep one task per section. Calcite holds tasks it has no time to run, so extra ones pile up.
+    if (q->task && q->task_due <= q->due)
+        return 0;
+    cancel_task(ctx, q);
+    q->task_due = q->due;
+    int rc = calcite_v1_task_schedule(ctx, CALCITE_V1_TASK_OWNER_PLAYER, q->job.player, delay, 0, JOB + index,
+                                      (uint8_t *)&q->job, sizeof(Job), &q->task);
+    if (rc)
+        q->task = 0;
+    return rc;
 }
 
 // DH sends requests in bursts. Refill each player's two buckets every tick.
@@ -502,7 +513,7 @@ static int allow(uint64_t player, int64_t tick, unsigned rate, int sync) {
     return 1;
 }
 
-static int disk_enabled(Config c, Job *j) {
+static int disk_enabled(Config c, const Job *j) {
     return c.baked && !c.mask && IS(((Text){j->level, j->len}), "minecraft:overworld");
 }
 
@@ -515,7 +526,7 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
         Pending *q = &queue[i];
         uint64_t live;
         if (q->job.player && calcite_v1_player_connection(ctx, q->job.player, &live))
-            finish(i);
+            finish(ctx, i);
         if (!q->job.player) {
             free_slot = i;
             continue;
@@ -523,8 +534,7 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
         if (q->job.player != j->player)
             continue;
         if (j->type == CLOSE) {
-            calcite_v1_task_cancel(ctx, q->task);
-            finish(i);
+            finish(ctx, i);
             continue;
         }
         if (j->type == UPDATE && q->world == world && q->job.pos == j->pos)
@@ -532,10 +542,8 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
         if (q->job.type == REQUEST && q->job.sync == j->sync)
             owned++;
         if (q->job.future == j->future && q->job.type != UPDATE) {
-            if (j->type == CANCEL) {
-                calcite_v1_task_cancel(ctx, q->task);
-                finish(i);
-            }
+            if (j->type == CANCEL)
+                finish(ctx, i);
             return;
         }
     }
@@ -563,39 +571,88 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
     }
     Pending *q = &queue[free_slot];
     q->job = *j;
-    q->retry = q->file = q->checked = 0;
-    q->started = q->prefetched = q->offset = q->version = 0;
+    q->retry = q->file = q->checked = q->task = 0;
+    q->started = q->offset = q->version = q->ready = 0;
+    q->missing = q->fewest = UNCHECKED;
+    q->stalled = tick + STALL_LIMIT;
+    q->polled = tick;
     q->world = world;
     q->order = ++serial;
     q->last_run = tick;
     q->deadline = tick + JOBS * 600;
-    if (schedule(ctx, free_slot, j->type == UPDATE ? 5 : 1)) {
-        finish(free_slot);
+    if (schedule(ctx, free_slot, j->type == UPDATE ? 5 : 1, tick)) {
+        finish(ctx, free_slot);
         if (j->type == REQUEST)
             reject(ctx, conn, j->future, 2);
     }
 }
 
-static int request_chunks(uint64_t ctx, Pending *q, Config c, unsigned first) {
+// Oldest section that ran out of terrain tickets. Younger ones leave the next free tickets to it.
+static uint64_t short_order;
+static int64_t short_until;
+
+// Count the section's missing chunks and ask for all of them, so sections generate side by side.
+static int request_chunks(uint64_t ctx, Pending *q, Config c, int64_t tick) {
     int x = coordinate(q->job.pos >> 8) * 64, z = coordinate(q->job.pos >> 36) * 64;
     int32_t y;
+    unsigned missing = 0;
+    int waiting = tick < short_until && short_order < q->order, full = 0;
     MARK("ticket request");
-    unsigned ahead = 4 * ((c.slices + 23) / 24);
-    for (unsigned k = first; k < 16 && k < first + ahead; k++) {
+    for (unsigned k = 0; k < 16; k++) {
         int bx = x + (k / 4) * 16, bz = z + (k % 4) * 16;
-        if (calcite_v1_terrain_top_y(ctx, q->world, bx, bz, CALCITE_V1_HEIGHTMAP_WORLD_SURFACE, &y) ==
-            CALCITE_V1_STATUS_PENDING) {
-            int rc = calcite_v1_terrain_request(ctx, q->world, bx, bz);
-            if (rc == CALCITE_V1_STATUS_BUDGET_EXCEEDED)
-                break;
-            if (rc && rc != CALCITE_V1_STATUS_PENDING)
-                return -1;
-        }
+        if (calcite_v1_terrain_top_y(ctx, q->world, bx, bz, CALCITE_V1_HEIGHTMAP_WORLD_SURFACE, &y) !=
+            CALCITE_V1_STATUS_PENDING)
+            continue;
+        missing++;
+        if (!c.generation || waiting || full)
+            continue;
+        int rc = calcite_v1_terrain_request(ctx, q->world, bx, bz);
+        if (rc == CALCITE_V1_STATUS_BUDGET_EXCEEDED)
+            full = 1;
+        else if (rc && rc != CALCITE_V1_STATUS_PENDING)
+            return -1;
     }
+    if (full) {
+        short_order = q->order;
+        short_until = tick + 10;
+    } else if (short_order == q->order)
+        short_until = 0;
+    // Calcite before #1544 (22 Dec 2026) may never finish a chunk, while the section's others unload
+    // and load again. So only a new low counts as progress. Time spent short of tickets does not count.
+    if (missing < q->fewest) {
+        q->fewest = missing;
+        q->stalled = tick + STALL_LIMIT;
+    } else if (waiting || full)
+        q->stalled += tick - q->polled;
+    q->polled = tick;
+    q->missing = missing;
+    // Without generation, sampling rejects a section with missing chunks.
+    q->ready = !missing || !c.generation;
     return 0;
 }
 
-static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices, unsigned *work) {
+// Work is counted in thousands of WASM instructions. By default Calcite stops a call at 20 million
+// and disables the plugin after a few such stops, so stay well below that.
+#define SLICE_WORK 250
+#define MAX_WORK 10000
+#define READ_WORK 300
+#define ENCODE_STEPS 40 // Encoder steps per unit of work
+#define POLLS 12 // Waiting sections checked per tick. Each check makes up to 32 server calls.
+
+// Every section sampled in a tick draws on the same allowance.
+static struct { int64_t tick; unsigned work, polls; } left = {.tick = -1};
+
+static void refill(Config c, int64_t tick) {
+    if (left.tick == tick)
+        return;
+    left.tick = tick;
+    left.polls = POLLS;
+    left.work = c.slices * SLICE_WORK < MAX_WORK ? c.slices * SLICE_WORK : MAX_WORK;
+}
+
+static void spend(unsigned work) { left.work = work < left.work ? left.work - work : 0; }
+
+static int sample_chunk(uint64_t ctx, Pending *q, Config c, int64_t tick) {
     Job *j = &q->job;
     int x = coordinate(j->pos >> 8) * 64, z = coordinate(j->pos >> 36) * 64;
     static unsigned first_beam;
@@ -606,7 +663,7 @@ static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices, un
         int status =
             calcite_v1_terrain_top_y(ctx, q->world, cx * 16, cz * 16, CALCITE_V1_HEIGHTMAP_WORLD_SURFACE, &y);
         if (status == CALCITE_V1_STATUS_PENDING && c.generation) {
-            return request_chunks(ctx, q, c, chunk);
+            return request_chunks(ctx, q, c, tick);
         }
         if (status)
             return -1;
@@ -629,17 +686,16 @@ static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices, un
         if (!surface_only)
             collect_beacons(cx, cz);
         memset(covered, 0, sizeof covered);
+        uncovered = 256;
         reading = 1;
-        if (n > 131072)
-            return 0;
+        spend(READ_WORK);
     }
     MARK("sample slices");
-    while (layer >= 0 && *slices && *work) {
-        int cost = slice(chunk);
+    while (layer >= 0 && left.work) {
+        unsigned cost = slice(chunk);
         if (!cost)
             return -1;
-        (*slices)--;
-        *work = (unsigned)cost < *work ? *work - cost : 0;
+        spend(cost);
     }
     if (layer < 0) {
         tint(chunk, first_beam);
@@ -650,25 +706,25 @@ static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices, un
     return 0;
 }
 
-static int progress(uint64_t ctx, Pending *q, Config c, int64_t now) {
-    if (encoding) {
-        MARK("encoding");
-        return encode_batch(q->job.pos, 110000 * ((c.slices + 23) / 24));
-    }
-    // Bound snapshot reads as well as slice work, even in short dimensions.
-    unsigned slices = c.slices, work = slices > 24 ? slices * 5 / 2 : 60;
-    unsigned reads = (slices + 23) / 24;
-    while (reads-- && slices && work) {
-        int result = sample_chunk(ctx, q, c, &slices, &work);
+static int progress(uint64_t ctx, Pending *q, Config c, int64_t tick, int64_t now) {
+    while (!encoding) {
+        if (!left.work)
+            return 0;
+        int result = sample_chunk(ctx, q, c, tick);
         if (result <= 0)
             return result;
         if (chunk == 16) {
             begin_encoding(q->job.pos, now);
             encoding = 1;
-            break;
         }
     }
-    return 0;
+    if (!left.work)
+        return 0;
+    MARK("encoding");
+    unsigned budget = left.work * ENCODE_STEPS;
+    int result = encode_batch(q->job.pos, &budget);
+    left.work = budget / ENCODE_STEPS;
+    return result;
 }
 
 // Collisions only force a live read. Remember edits even after the byte cache wraps.
@@ -757,14 +813,14 @@ static void recover_tasks(uint64_t ctx, int64_t tick) {
         }
         Pending *q = &queue[i];
         if (q->job.player && tick - q->last_run > (active == i ? 1 : 8)) {
-            calcite_v1_task_cancel(ctx, q->task);
+            cancel_task(ctx, q);
             // A skipped callback leaves completed chunks intact. A partial write does not.
             if (active == i && sampling)
                 active = JOBS;
             q->offset = 0;
             q->last_run = tick;
-            if (schedule(ctx, i, 1))
-                finish(i);
+            if (schedule(ctx, i, 1, tick))
+                finish(ctx, i);
         }
     }
 }
@@ -820,19 +876,41 @@ static int still_waiting(uint64_t ctx, unsigned i, int64_t tick) {
         if (q->job.type == REQUEST)
             reject(ctx, conn, q->job.future, 2);
     }
-    finish(i);
+    finish(ctx, i);
     return 0;
 }
 
-static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
+// Line up the oldest ready section behind the active one, so it can use what is left of the tick.
+static void wake(uint64_t ctx, int64_t tick) {
+    unsigned next = JOBS;
+    for (unsigned i = 0; i < JOBS; i++)
+        if (i != active && queue[i].job.player && queue[i].ready &&
+            (next == JOBS || queue[i].order < queue[next].order))
+            next = i;
+    if (next != JOBS && queue[next].due > tick + 1)
+        schedule(ctx, next, 1, tick);
+}
+
+static int current(unsigned i, const Job *j) {
+    const Job *own = &queue[i].job;
+    return own->player && own->player == j->player && own->future == j->future && own->pos == j->pos;
+}
+
+static void step(uint64_t ctx, unsigned i, const Job *j, int64_t tick) {
     Pending *q = &queue[i];
-    if (!q->job.player || q->job.player != j->player || q->job.future != j->future || q->job.pos != j->pos)
+    if (!current(i, j))
         return;
     q->last_run = tick;
     int64_t now;
     uint64_t conn;
     if (calcite_v1_player_connection(ctx, j->player, &conn)) {
-        finish(i);
+        finish(ctx, i);
+        return;
+    }
+    // The beat can move the next step past the time this task was set for.
+    if (q->due > tick) {
+        if (schedule(ctx, i, q->due - tick, tick))
+            goto failed;
         return;
     }
     Config c = config(ctx);
@@ -847,8 +925,8 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
             if (e->world == q->world && e->pos == j->pos && e->mask == c.mask && e->len &&
                 (q->version == e->version || now - e->cached_at < c.ttl * 1000)) {
                 if (deliver(ctx, conn, q, e, tick))
-                    finish(i);
-                else if (schedule(ctx, i, 1))
+                    finish(ctx, i);
+                else if (schedule(ctx, i, 1, tick))
                     goto failed;
                 return;
             }
@@ -859,30 +937,30 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         int retry = c.flight && q->retry && tick >= q->retry;
         if (q->file || ((!q->checked || retry) && disk && j->type == REQUEST &&
                         !needs_live(j->pos) && lookup(ctx, q, i, tick))) {
-            if (schedule(ctx, i, 1))
+            if (schedule(ctx, i, 1, tick))
                 goto failed;
             return;
         }
-        if (active != JOBS && still_waiting(ctx, active, tick)) {
-            // Start loading once while the older section is still being sampled.
-            if (c.generation && c.slices > 24 && !q->prefetched) {
-                q->prefetched = 1;
-                if (request_chunks(ctx, q, c, 0) < 0)
-                    goto failed;
-            }
-            if (!schedule(ctx, i, c.slices > 24 ? 1 : 5))
-                return;
-            goto failed;
+        refill(c, tick);
+        if (!left.polls) {
+            if (schedule(ctx, i, 1, tick))
+                goto failed;
+            return;
         }
-        // A newly arrived request must not jump ahead of a sleeping retry.
-        for (unsigned k = 0; k < JOBS; k++) {
-            if (!queue[k].job.player || queue[k].order >= q->order)
-                continue;
-            if (!still_waiting(ctx, k, tick))
-                continue;
-            if (!schedule(ctx, i, 2))
-                return;
+        left.polls--;
+        if (request_chunks(ctx, q, c, tick) < 0 || tick > q->stalled)
             goto failed;
+        // Start the oldest ready section. One that still generates must not hold up the rest.
+        int wait = !q->ready || (active != JOBS && still_waiting(ctx, active, tick));
+        for (unsigned k = 0; !wait && k < JOBS; k++)
+            wait = queue[k].job.player && (queue[k].ready || queue[k].missing == UNCHECKED) &&
+                   queue[k].order < q->order && still_waiting(ctx, k, tick);
+        if (wait) {
+            if (schedule(ctx, i, 5, tick))
+                goto failed;
+            if (active == JOBS)
+                wake(ctx, tick);
+            return;
         }
         surface_only = c.mask;
         sampling = 1;
@@ -890,6 +968,7 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         if (!q->started)
             q->deadline = tick + 600;
         q->started = 1;
+        q->ready = 0;
         chunk = reading = encoding = count = dirty = beams.n = 0;
         memset(slots, 0, sizeof slots);
         for (unsigned k = 0; k < 4096; k++)
@@ -898,18 +977,18 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
     }
     if (surface_only != (int)c.mask)
         goto failed;
-    if (tick != last_step) {
-        last_step = tick;
+    refill(c, tick);
+    if (left.work) {
         MARK("progress");
         sampling = 1;
-        int result = progress(ctx, q, c, now);
+        int result = progress(ctx, q, c, tick, now);
         if (result < 0) {
             MARK("failed");
             goto failed;
         }
         if (result && dirty) {
             active = JOBS;
-            if (!schedule(ctx, i, 1))
+            if (!schedule(ctx, i, 1, tick))
                 return;
             goto failed;
         }
@@ -920,19 +999,22 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
             Entry *e = store(q->world, j->pos, dto, saved, created, surface_only, &beams);
             active = JOBS;
             if (deliver(ctx, conn, q, e, tick))
-                finish(i);
-            else if (schedule(ctx, i, 1))
+                finish(ctx, i);
+            else if (schedule(ctx, i, 1, tick))
                 goto failed;
+            wake(ctx, tick);
             return;
         }
         sampling = 0;
     }
-    if (!schedule(ctx, i, 1))
+    if (!schedule(ctx, i, 1, tick)) {
+        wake(ctx, tick);
         return;
+    }
 failed:
     if (j->type == REQUEST)
         reject(ctx, conn, j->future, 2);
-    finish(i);
+    finish(ctx, i);
 }
 
 // Keep subscriptions when the byte ring wraps. Drain a few updates as queue slots open.
@@ -973,11 +1055,12 @@ static void refresh(uint64_t ctx, int64_t tick) {
     }
 }
 
-static void changed(uint64_t ctx, int64_t tick, unsigned n) {
+// Parses the event's fields into `tags`. The caller passes the result to `close_event`, unless it is null.
+static Tag *open_event(uint64_t ctx, unsigned n) {
     static uint8_t input[65536];
     if (n > sizeof input || calcite_v1_event_cancelled(ctx) ||
         calcite_v1_invocation_input(ctx, input, n) != (int)n)
-        return;
+        return 0;
     // Keep the in-flight chunk's NBT index intact while parsing event fields.
     static Tag events[4096];
     Tag *saved_tags = tags;
@@ -991,6 +1074,18 @@ static void changed(uint64_t ctx, int64_t tick, unsigned n) {
         parse(10, (Text){0}, 0);
     else
         bad = 1;
+    return saved_tags;
+}
+
+static void close_event(Tag *saved_tags) {
+    tags = saved_tags;
+    capacity = 65536;
+}
+
+static void changed(uint64_t ctx, int64_t tick, unsigned n) {
+    Tag *saved_tags = open_event(ctx, n);
+    if (!saved_tags)
+        return;
     Text player = {0}, world = {0};
     int minx = 30000000, minz = 30000000, maxx = -30000000, maxz = -30000000;
     if (!bad) {
@@ -1026,8 +1121,7 @@ static void changed(uint64_t ctx, int64_t tick, unsigned n) {
         maxx = (maxx + pad) >> 6;
         maxz = (maxz + pad) >> 6;
     }
-    tags = saved_tags;
-    capacity = 65536;
+    close_event(saved_tags);
     if (minx > maxx || minz > maxz)
         return;
     CalciteV1Location loc;
@@ -1076,6 +1170,117 @@ static void changed(uint64_t ctx, int64_t tick, unsigned n) {
     refresh(ctx, tick);
 }
 
+static int resolve(uint64_t ctx, const Job *j, uint64_t *world) {
+    uint8_t raw[150];
+    for (unsigned i = 0; i < j->len; i++)
+        raw[i] = j->level[i] == 'D' ? '.' : j->level[i] == 'S' ? '/' : j->level[i];
+    return !calcite_v1_world_by_name(ctx, raw, j->len, world);
+}
+
+// Calcite skips tasks and messages in ticks that start late, which is most of them on a full server.
+// It always delivers async results, in the scope of the player whose call asked. So while a world has
+// sections to build, keep one read of a missing file going there and work through the queue as it
+// returns. The allowance in `left` bounds this work as it does the tasks'.
+static struct { uint64_t op, world, player; int64_t sent; } beats[BEATS];
+
+// Needs a call in the player's own scope.
+static void beat(uint64_t ctx, uint64_t player, uint64_t world, int64_t tick) {
+    unsigned free = BEATS;
+    for (unsigned k = 0; k < BEATS; k++) {
+        int live = beats[k].op && tick - beats[k].sent < 40;
+        if (live && beats[k].world == world)
+            return;
+        if (!live)
+            free = k;
+    }
+    if (free == BEATS)
+        return;
+    uint64_t op;
+    if (calcite_v1_async_file(ctx, CALCITE_V1_FILE_OP_READ, TEXT("beat"), NULL, 0, BEAT + free, &op))
+        return;
+    beats[free].op = op;
+    beats[free].world = world;
+    beats[free].player = player;
+    beats[free].sent = tick;
+}
+
+// A server that is late from the start never runs the task or message that starts the first beat.
+// It does run handlers for what a client sent, so a walking player can start one.
+static void moved(uint64_t ctx, int64_t tick, unsigned n) {
+    int waiting = 0;
+    for (unsigned i = 0; i < JOBS && !waiting; i++)
+        waiting = inbox[i].job.player || queue[i].job.player;
+    if (!waiting)
+        return;
+    Tag *saved_tags = open_event(ctx, n);
+    if (!saved_tags)
+        return;
+    Text field = bad ? (Text){0} : tags[FIELD(1, "player")].value;
+    uint64_t player = field.n == 8 ? read_be(field.p, 8) : 0;
+    close_event(saved_tags);
+    CalciteV1Location loc;
+    if (!player || calcite_v1_player_location(ctx, player, (uint8_t *)&loc, sizeof loc) != sizeof loc)
+        return;
+    for (unsigned i = 0; i < JOBS; i++) {
+        uint64_t world;
+        if ((queue[i].job.player && queue[i].world == loc.world) ||
+            (inbox[i].job.player && resolve(ctx, &inbox[i].job, &world) && world == loc.world)) {
+            beat(ctx, player, loc.world, tick);
+            return;
+        }
+    }
+}
+
+static void accept(uint64_t ctx, unsigned slot, uint64_t world, int64_t tick) {
+    Job j = inbox[slot].job;
+    inbox[slot].job.player = 0;
+    enqueue(ctx, &j, world, tick);
+}
+
+static void on_beat(uint64_t ctx, unsigned k, unsigned n, int64_t tick) {
+    uint64_t op;
+    if (n != 8 || calcite_v1_invocation_input(ctx, (uint8_t *)&op, 8) != 8 || !op || beats[k].op != op)
+        return;
+    beats[k].op = 0;
+    uint64_t player = beats[k].player, world = beats[k].world;
+    CalciteV1Location loc;
+    // Once the player leaves, this call can't read chunks. The next task or message starts a new beat.
+    if (calcite_v1_player_location(ctx, player, (uint8_t *)&loc, sizeof loc) != sizeof loc || loc.world != world)
+        return;
+    // An interrupted call can leave a half-written section.
+    if (sampling)
+        active = JOBS;
+    sampling = 0;
+    for (unsigned i = 0; i < JOBS; i++) {
+        uint64_t target;
+        if (inbox[i].job.player && resolve(ctx, &inbox[i].job, &target) && target == world)
+            accept(ctx, i, world, tick);
+    }
+    refill(config(ctx), tick);
+    uint8_t done[JOBS] = {0};
+    for (;;) {
+        unsigned next = JOBS;
+        for (unsigned i = 0; i < JOBS; i++) {
+            Pending *q = &queue[i];
+            if (!q->job.player || q->world != world || done[i] || (q->due > tick && i != active && !(q->ready && left.work)))
+                continue;
+            if (next == JOBS || i == active || (next != active && q->order < queue[next].order))
+                next = i;
+        }
+        if (next == JOBS)
+            break;
+        done[next] = 1;
+        queue[next].due = tick;
+        Job j = queue[next].job;
+        step(ctx, next, &j, tick);
+    }
+    for (unsigned i = 0; i < JOBS; i++)
+        if (queue[i].job.player && queue[i].world == world) {
+            beat(ctx, player, world, tick);
+            return;
+        }
+}
+
 uint32_t calcite_v1_plugin_abi(void) { return CALCITE_V1_ABI_VERSION; }
 int32_t calcite_v1_on_load(uint64_t ctx) {
     uint64_t sub;
@@ -1087,6 +1292,10 @@ int32_t calcite_v1_on_load(uint64_t ctx) {
                                       CALCITE_V1_EVENT_EXPLOSION};
     for (unsigned i = 0; !rc && i < sizeof events / sizeof events[0]; i++)
         rc = calcite_v1_event_subscribe(ctx, events[i], CALCITE_V1_PRIORITY_OBSERVE, &sub);
+    // Before API 1.8 Calcite copied every mob in the world for each of these calls.
+    uint32_t abi;
+    if (!rc && !calcite_v1_abi_version(ctx, &abi) && abi >= 0x10008u)
+        rc = calcite_v1_event_subscribe(ctx, CALCITE_V1_EVENT_PLAYER_MOVE_BLOCK, CALCITE_V1_PRIORITY_OBSERVE, &sub);
     if (!rc)
         rc = calcite_v1_channel_register(ctx, TEXT(channel), 1u << CALCITE_V1_PROTOCOL_STATE_PLAY);
     return rc;
@@ -1094,13 +1303,6 @@ int32_t calcite_v1_on_load(uint64_t ctx) {
 int32_t calcite_v1_on_unload(uint64_t ctx) {
     (void)ctx;
     return 0;
-}
-
-static int resolve(uint64_t ctx, Job *j, uint64_t *world) {
-    uint8_t raw[150];
-    for (unsigned i = 0; i < j->len; i++)
-        raw[i] = j->level[i] == 'D' ? '.' : j->level[i] == 'S' ? '/' : j->level[i];
-    return !calcite_v1_world_by_name(ctx, raw, j->len, world);
 }
 
 int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n) {
@@ -1116,12 +1318,19 @@ int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n)
         read_plan(ctx, n);
         return 0;
     }
+    if (kind == CALCITE_V1_CALL_KIND_ASYNC && target >= BEAT && target < BEAT + BEATS) {
+        on_beat(ctx, target - BEAT, n, tick);
+        return 0;
+    }
     if (kind == CALCITE_V1_CALL_KIND_ASYNC && target < JOBS + 8) {
         loaded(ctx, target, n);
         return 0;
     }
     if (kind == CALCITE_V1_CALL_KIND_EVENT) {
-        changed(ctx, tick, n);
+        if (target == CALCITE_V1_EVENT_PLAYER_MOVE_BLOCK)
+            moved(ctx, tick, n);
+        else
+            changed(ctx, tick, n);
         return 0;
     }
     if (kind == CALCITE_V1_CALL_KIND_MESSAGE && target != JOB) {
@@ -1134,8 +1343,13 @@ int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n)
     if (n != sizeof j || calcite_v1_invocation_input(ctx, (uint8_t *)&j, n) != (int)n || j.len > 150 || j.sync > 1)
         return 0;
     if (kind == CALCITE_V1_CALL_KIND_TASK && target >= JOB && target < JOB + JOBS) {
+        uint64_t world = queue[target - JOB].world;
+        if (current(target - JOB, &j))
+            queue[target - JOB].task = 0;
         step(ctx, target - JOB, &j, tick);
         refresh(ctx, tick);
+        if (queue[target - JOB].job.player == j.player)
+            beat(ctx, j.player, world, tick);
     } else if (kind == CALCITE_V1_CALL_KIND_MESSAGE && target == JOB) {
         unsigned slot = 0;
         if (j.type == REQUEST) {
@@ -1145,16 +1359,17 @@ int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n)
                 return 0;
             j = inbox[slot].job;
         }
-        uint64_t world = 0;
-        if (j.type == CANCEL || j.type == CLOSE || (j.type == REQUEST && resolve(ctx, &j, &world)))
-            enqueue(ctx, &j, world, tick);
-        else if (j.type == REQUEST) {
-            uint64_t conn;
+        uint64_t world = 0, conn;
+        if (j.type == CANCEL || j.type == CLOSE)
+            enqueue(ctx, &j, 0, tick);
+        else if (j.type == REQUEST && resolve(ctx, &j, &world)) {
+            accept(ctx, slot, world, tick);
+            beat(ctx, j.player, world, tick);
+        } else if (j.type == REQUEST) {
+            inbox[slot].job.player = 0;
             if (!calcite_v1_player_connection(ctx, j.player, &conn))
                 reject(ctx, conn, j.future, 2);
         }
-        if (j.type == REQUEST)
-            inbox[slot].job.player = 0;
     }
     return 0;
 }

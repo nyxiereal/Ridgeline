@@ -31,7 +31,7 @@ Enable distant generation in the DH client. The client must announce the channel
 
 ## Settings
 
-Calcite creates `plugins/ridgeline/config.toml` on first load. Restart after editing. Use decimal integers. If you upgrade from 0.2, set `slices_per_tick = 24` in your existing file to use the new default.
+Calcite creates `plugins/ridgeline/config.toml` on first load. Restart after editing. Use decimal integers. Upgrading keeps your existing file. If you upgrade from 0.3 or earlier, set `slices_per_tick = 48` in it to use the new default.
 
 | Key | Default | Range | Purpose |
 | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ Calcite creates `plugins/ridgeline/config.toml` on first load. Restart after edi
 | `cache_seconds` | 120 | 1 to 3600 | Reuse time for sections in memory. Disk files have no time limit |
 | `generation` | 1 | 0 or 1 | Set to 0 to serve only loaded or cached terrain |
 | `updates` | 1 | 0 or 1 | Send updates after observed block changes |
-| `slices_per_tick` | 24 | 1 to 96 | Maximum number of 16-block-high slices per sampling tick. Complex slices use more of the tick budget |
+| `slices_per_tick` | 48 | 1 to 96 | Work per region per tick, counted in 16-block-high slices of average terrain. Complex slices count as more. The limit of 10 million WASM instructions per tick is reached at 40 |
 | `anti_xray` | 0 | 0 or 1 | Set to 1 to send only the top of each column and omit beacon data |
 | `baked_overworld` | 0 | 0 or 1 | Serve initial Overworld requests from prepared files when anti-xray is off |
 | `flight_prefetch` | 0 | 0 or 1 | Ask the local helper to prepare Overworld sections around moving players |
@@ -51,13 +51,23 @@ The manifest requests `world_write` for terrain tickets, `events` for updates an
 
 A live Fabric client saved terrain beyond the server view distance in the Overworld, Nether and End with Calcite's default 10 ms deadline. Overworld sections took 2 to 5 seconds in that run. In a separate Wasmtime test that repeated the same loaded chunk 16 times, the first response moved from tick 136 to tick 42. Generation, queue depth and terrain complexity affect delivery time.
 
-For faster loading on a local server, set `slices_per_tick = 96` and `requests_per_second = 4`. Ridgeline can then sample up to four chunks per tick and request terrain for queued sections while it builds the current one. Set `radius = 256` for a 256-chunk range and reconnect so DH receives the new settings.
+On a busy server, set these in `calcite.properties`. They apply to all plugins together.
 
-Stock Calcite 26.4.1 supports Ridgeline's 256-chunk radius, disk cache and compression. The server limits plugins to 16 terrain tickets in total and holds each for 100 ticks. This limits how fast Ridgeline can generate missing terrain. Watch `/profile plugins` for budget overruns and `/tps` for slow ticks. A larger radius can grow the world on disk even while the player stands still.
+```properties
+plugin-terrain-tickets=256
+plugin-terrain-ready-ticks=40
+```
+
+A section that must be generated needs 16 tickets. Calcite's defaults are 16 tickets, each held for up to 100 ticks, so at most one such section can be generated every five seconds. Chunks were ready 5 to 10 ticks after the request in tests with 25 players, so the shorter hold frees most tickets sooner.
+
+Use a Calcite build with #1544, merged on 22 December 2026 after that day's nightly. Builds with a plugin API older than 1.8 also copy every mob in the world whenever a plugin runs for a player. With about 2,300 mobs, that took 27 ms per tick. It made the server late, and Calcite skips plugin tasks and messages in late ticks.
+
+Set `radius = 256` for a 256-chunk range and reconnect so DH receives the new settings. Watch `/profile plugins` for budget overruns and `/tps` for slow ticks. A larger radius can grow the world on disk even while the player stands still.
 
 - One section spans 16 chunks. Ridgeline needs region access to all of them. Cancellation stops queued work and further packets. Existing tickets expire on the server.
 - Ridgeline holds up to 80 incoming requests until Calcite delivers them to the player queue. It retries the handoff every nine ticks for up to 600 ticks and ignores late duplicates.
-- Each region instance builds one section at a time and queues up to 80 jobs. If Calcite skips a scheduled callback, Ridgeline resumes at the last completed step. If a callback stops mid-write, Ridgeline rebuilds the section. Recovery works with anti-xray on and flight prefetch off. An active build times out after 600 ticks. The memory cache holds up to 128 sections in 16 MiB and clears on restart. Timestamp checks also use the persistent cache. For a current client, Ridgeline sends a nine-byte DH reply without the terrain.
+- Each region instance queues up to 80 jobs. It requests the chunks of waiting sections while it builds the current one, and builds the oldest section whose chunks are ready. When tickets run out, the oldest section gets the next free ones. If Calcite skips a scheduled callback, Ridgeline resumes at the last completed step. If a callback stops mid-write, Ridgeline rebuilds the section. Recovery works with anti-xray on and flight prefetch off. A section fails after 600 ticks without a new chunk, not counting time without free tickets. Calcite builds before #1544 (22 December 2026) can leave a chunk unfinished, and sections at the edge of the generated world then fail this way. The memory cache holds up to 128 sections in 16 MiB and clears on restart. Timestamp checks also use the persistent cache. For a current client, Ridgeline sends a nine-byte DH reply without the terrain.
+- While sections wait, Ridgeline keeps one small file read going in each world. Calcite delivers the result even in late ticks, so building continues when the server is behind. The same per-tick limit applies. At most 12 waiting sections check their chunks in one tick. With plugin API 1.8 or newer, a player crossing a block edge can also start this. On older servers, or when nobody in the world moves, the first section waits for a tick that starts on time.
 - Ridgeline tracks up to 32 recipients for each of the last 128 distinct sections, even after the terrain bytes leave the cache. It refreshes nearby recipients when Calcite reports a break, placement, piston move, falling block landing or explosion. Event data must fit in 64 KiB and 4,095 NBT tags. Changes without an event, including command edits, can leave disk files stale.
 - A chunk snapshot must fit below 4 MiB and within 65,535 NBT tags. A section can contain 4,096 material and biome pairs and 512 runs per column. Ridgeline sends up to 512 KiB per transfer per callback and 2 MiB per region per tick. It rejects sections above 8 MiB.
 - Missing light arrays use zero block light and carry skylight down from above. Without a saved skylight layer above the terrain, the initial value is zero in the Nether and End and 15 elsewhere. Ridgeline reads up to 128 active beacons per section. It combines stained glass and pane colors into one tint per beam. The snapshot must include the beacon's saved level.
@@ -90,7 +100,7 @@ On a local Linux server with the default world path, build `build/bake` as above
 
 Set `flight_prefetch = 1`, `generation = 1`, `baked_overworld = 1` and `anti_xray = 0` in the plugin config and restart Calcite.
 
-For faster generation during flight, the test server used a patched Calcite build with `plugin-terrain-tickets=512` and `plugin-terrain-ready-ticks=4` in `calcite.properties`. Stock Calcite lacks these settings. The patch releases tickets sooner once a chunk is ready. This affects every plugin that reads terrain.
+For faster generation during flight, set `plugin-terrain-tickets=512` and `plugin-terrain-ready-ticks=4` in `calcite.properties`. The second setting releases tickets sooner once a chunk is ready. Both affect every plugin that reads terrain.
 
 Ridgeline reports up to 32 Overworld players every four ticks while active. The helper prioritizes outstanding client requests, fills gaps within 32 chunks and favors the direction of travel farther out. Eight workers encode saved sections. The helper uses Zstandard level 12 during play and level 17 for offline region builds. The plugin checks the current radius again before requesting up to 64 chunks per tick. Ordinary requests still work if the helper stops or a chunk is still in memory.
 

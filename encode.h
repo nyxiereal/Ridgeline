@@ -42,6 +42,26 @@ static void begin_encoding(uint64_t pos, int64_t now) {
     saved = end;
 }
 
+static uint8_t *small(uint8_t *out, unsigned n) {
+    while (n >= 128) {
+        *out++ = n | 128;
+        n >>= 7;
+    }
+    *out++ = n;
+    return out;
+}
+
+// One value for each of the 4096 columns.
+static void metadata(uint8_t value) {
+    put(4096, 4);
+    if (output_limit - end < 4096) {
+        overflow = 1;
+        return;
+    }
+    memset(dto + end, value, 4096);
+    end += 4096;
+}
+
 static unsigned cell_index(unsigned i) {
     switch (part) {
     case 0:
@@ -57,7 +77,8 @@ static unsigned cell_index(unsigned i) {
     }
 }
 
-static int encode_batch(uint64_t pos, unsigned budget) {
+// Takes what it encodes off the budget.
+static int encode_batch(uint64_t pos, unsigned *budget) {
     packet = dto;
     output_limit = sizeof dto;
     end = saved;
@@ -70,28 +91,39 @@ static int encode_batch(uint64_t pos, unsigned budget) {
         unsigned size = part ? 64 : 62 * 62;
         while (cell < size) {
             Column *c = &columns[cell_index(cell++)];
-            if (!field)
-                varint(c->n);
-            else
-                for (unsigned i = 0; i < c->n; i++) {
-                    Run r = c->runs[i];
-                    unsigned delta = r.bottom + r.height - previous;
-                    if (field == 1)
-                        varint((r.id << 2) | (r.light ? 2 : 0) | (delta != 0));
-                    if (field == 2)
-                        varint(r.height);
-                    if (field == 3 && delta)
-                        varint((delta << 1) ^ (0u - (delta >> 31)));
-                    if (field == 4 && r.light)
-                        put(r.light, 1);
-                    previous = r.bottom;
-                }
-            if (overflow)
+            // Every value here fits in three bytes.
+            if (output_limit - end < 3 * (c->n + 1))
                 return -1;
-            unsigned cost = field ? c->n + 1 : 1;
-            if (cost >= budget)
+            uint8_t *out = dto + end;
+            const Run *run = c->runs, *last = run + c->n;
+            if (!field)
+                out = small(out, c->n);
+            else if (field == 1)
+                for (; run < last; run++) {
+                    out = small(out, (run->id << 2) | (run->light ? 2 : 0) |
+                                         (run->bottom + run->height != previous));
+                    previous = run->bottom;
+                }
+            else if (field == 2)
+                for (; run < last; run++)
+                    out = small(out, run->height);
+            else if (field == 3)
+                for (; run < last; run++) {
+                    int delta = run->bottom + run->height - (int)previous;
+                    if (delta)
+                        out = small(out, ((unsigned)delta << 1) ^ (delta >> 31));
+                    previous = run->bottom;
+                }
+            else
+                for (; run < last; run++) {
+                    *out = run->light;
+                    out += run->light != 0;
+                }
+            end = out - dto;
+            unsigned cost = c->n + 4;
+            if (cost >= *budget)
                 goto pause;
-            budget -= cost;
+            *budget -= cost;
         }
         cell = previous = 0;
         if (++field == 5) {
@@ -112,20 +144,16 @@ static int encode_batch(uint64_t pos, unsigned budget) {
         points = points * 31 + hash;
         steps = steps * 31 + 9;
         modes *= 31;
-        if (c->n + 1 >= budget)
+        if (c->n + 4 >= *budget)
             goto pause;
-        budget -= c->n + 1;
+        *budget -= c->n + 4;
     }
     unsigned hash = (unsigned)pos ^ (pos >> 32);
     hash = ((hash * 31 + points) * 17 + steps) * 43 + modes;
     for (unsigned k = 0; k < 4; k++)
         dto[8 + k] = hash >> (24 - k * 8);
-    put(4096, 4);
-    for (int i = 0; i < 4096; i++)
-        put(9, 1);
-    put(4096, 4);
-    for (int i = 0; i < 4096; i++)
-        put(0, 1);
+    metadata(9);
+    metadata(0);
     offset = end;
     put(0, 4);
     put(count, 4);
@@ -150,6 +178,7 @@ static int encode_batch(uint64_t pos, unsigned budget) {
     saved = end;
     return 1;
 pause:
+    *budget = 0;
     saved = end;
     return 0;
 }

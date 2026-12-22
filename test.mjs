@@ -8,8 +8,8 @@ let world = 'minecraft:overworld'
 const worldId = () => world.endsWith('overworld') ? 1n : world.endsWith('nether') ? 2n : 3n
 const current = 9n << 56n
 const memory = (ptr, n) => Buffer.from(wasm.memory.buffer, ptr, n)
-let input, job, pending = false, tick = 100n, samples = 0
-const sent = [], tasks = [], tickets = []
+let input, job, pending = false, tick = 100n, samples = 0, reads = 0, room = Infinity, abi = 0x10008, handle = 0n
+const subscribed = new Set(), sent = [], tasks = [], tickets = [], due = new WeakMap(), handles = new WeakMap()
 const be = (value, n = 4) => {
   const b = Buffer.alloc(n)
   b.writeUIntBE(value >>> 0, 0, n)
@@ -86,16 +86,29 @@ const host = {
     assert.equal(map, 1)
     assert((x >= -64 && x < 0 || x >= 64 && x < 192) && z >= 64 && z < 128)
     memory(out, 4).writeInt32LE(z + x)
-    return pending ? -18 : 0
+    return (typeof pending === 'function' ? pending(x, z) : pending) ? -18 : 0
   },
   config_write_default() {},
   config_read(ctx, p, n) { return memory(p, n).write(settings) },
-  event_subscribe() {},
+  event_subscribe(ctx, event) {
+    subscribed.add(event)
+    return 0
+  },
+  abi_version(ctx, out) {
+    memory(out, 4).writeUInt32LE(abi)
+    return 0
+  },
   event_cancelled() { return 0 },
   world_name(ctx, level, p, n) { return memory(p, n).write(world) },
-  terrain_request(ctx, level, x, z) { tickets.push([x, z]) },
+  terrain_request(ctx, level, x, z) {
+    if (tickets.some(held => held[0] === x && held[1] === z)) return 0
+    if (tickets.length >= room) return -15
+    tickets.push([x, z])
+  },
   chunk_at(ctx, level, x, z, p) { memory(p, 8).writeBigUInt64LE(8n) },
-  chunk_nbt_read(ctx, handle, p) { memory(p, 8).writeBigUInt64LE(9n) },
+  chunk_nbt_read(ctx, handle, p) {
+    reads++
+    memory(p, 8).writeBigUInt64LE(9n) },
   scratch_read(ctx, handle, offset, len, p, cap) { return data.copy(memory(p, cap)) },
   scratch_free() {},
   task_schedule(ctx, owner, player, delay, period, id, p, n, out) {
@@ -105,10 +118,16 @@ const host = {
       return 0
     }
     assert.equal(player, 7n)
-    tasks.push([Buffer.from(memory(p, n)), BigInt(id), 2])
-    memory(out, 8).writeBigUInt64LE(11n)
+    const task = [Buffer.from(memory(p, n)), BigInt(id), 2]
+    due.set(task, tick + BigInt(delay))
+    handles.set(task, ++handle)
+    memory(out, 8).writeBigUInt64LE(handle)
+    tasks.push(task)
   },
-  task_cancel() { tasks.length = 0 }
+  task_cancel(ctx, id) {
+    const at = tasks.findIndex(task => handles.get(task) === id)
+    if (at >= 0) tasks.splice(at, 1)
+  }
 }
 const module = await WebAssembly.compile(readFileSync('build/ridgeline.wasm'))
 const instantiate = () => new WebAssembly.Instance(module, { calcite_v1: host }).exports
@@ -135,17 +154,23 @@ assert.equal(job, undefined)
 assert.equal(sent.length, 0)
 call(request)
 call(...job)
+// Like Calcite, run tasks by due tick, then in the order they were scheduled.
+function turn() {
+  const task = tasks.reduce((a, b) => due.get(b) < due.get(a) ? b : a)
+  tasks.splice(tasks.indexOf(task), 1)
+  if (tick < due.get(task)) tick = due.get(task)
+  call(...task)
+}
 function run() {
   let left = 640
   while (tasks.length) {
     assert(--left > 0)
-    tick++
-    call(...tasks.shift())
+    turn()
   }
 }
 pending = true
-call(...tasks.shift())
-assert.equal(tickets.length, 4)
+turn()
+assert.equal(tickets.length, 16)
 pending = false
 run()
 const split = sent.shift()
@@ -177,6 +202,7 @@ assert.equal(sent.shift().readUInt32BE(), 0x11000a)
 writeFileSync('build/update.bin',sent.shift())
 world = 'minecraft:the_nether'
 const nether = Buffer.concat([request.subarray(0,8), utf(world), request.subarray(-9)])
+tick += 20n
 call(nether)
 call(...job)
 call(Buffer.from('0011000512345678','hex'))
@@ -201,7 +227,7 @@ settings = 'generation = 0\n'
 call(end)
 call(...job)
 run()
-assert.equal(tickets.length,4)
+assert.equal(tickets.length,16)
 assert.equal(sent.shift().readUInt32BE(),0x110006)
 console.log('WASM terrain, generation, cache, sync, updates, cancellation and bounds passed')
 tick += 20n
@@ -267,9 +293,10 @@ const requestAt = (x, id) => {
 }
 requestAt(1, 21)
 requestAt(2, 22)
-const initial = samples
+const initial = reads
+tick++
 call(...tasks.pop())
-assert.equal(samples,initial)
+assert.equal(reads,initial)
 run()
 assert.deepEqual(sent.filter(b=>b[3]===8).map(b=>b.readUInt32BE(4)),[21,22])
 console.log('FIFO order passed')
@@ -331,7 +358,7 @@ assert.equal(sent.shift()[3], 9)
 writeFileSync('build/large.bin', Buffer.concat(parts))
 sent.length = 0
 requestAt(1, 23)
-call(...tasks.shift())
+turn()
 assert.equal(sent.length,4)
 call(Buffer.from('0011000500000017','hex'))
 call(...job)
@@ -384,15 +411,17 @@ assert.equal(sent.shift().readUInt32BE(5), 256)
 call(request)
 call(...job)
 pending = true
-call(...tasks.shift())
+turn()
 assert.equal(tickets.length, 16)
 pending = false
-for (let i = 0; i < 4; i++) {
-  const start = samples
-  tick++
-  call(...tasks.shift())
-  assert.equal(samples - start, 4)
+// A section is spread over ticks even at the highest setting.
+const batches = []
+for (const start = reads; reads - start < 16;) {
+  const before = reads
+  turn()
+  batches.push(reads - before)
 }
+assert(batches.length > 1 && Math.max(...batches) < 16)
 run()
 assert.deepEqual(sent.shift(), split)
 assert.equal(sent.shift()[3], 8)
@@ -402,13 +431,205 @@ tickets.length = 0
 pending = true
 requestAt(1, 41)
 requestAt(2, 42)
-call(...tasks.shift())
-call(...tasks.shift())
+turn()
+turn()
 assert.equal(new Set(tickets.map(pair => pair.join(','))).size, 32)
 pending = false
 run()
 assert.deepEqual(sent.filter(b => b[3] === 8).map(b => b.readUInt32BE(4)), [41, 42])
 console.log('Batched snapshots, identical terrain and prefetch order passed')
+
+// A finished section must not wait behind an older one that is still generating.
+const finished = () => sent.filter(b => b[3] === 8).map(b => b.readUInt32BE(4))
+const first = x => x >= 64 && x < 128
+const limited = ticks => { for (const stop = tick + ticks; tasks.length && tick < stop;) turn() }
+sent.length = 0
+tick += 40n
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+pending = first
+requestAt(1, 43)
+requestAt(2, 44)
+limited(100n)
+assert.deepEqual(finished(), [44])
+pending = false
+run()
+assert.deepEqual(finished(), [44, 43])
+
+// When tickets run out, the oldest section gets the next free ones.
+sent.length = tickets.length = 0
+tick += 40n
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+pending = true
+room = 8
+requestAt(1, 45)
+requestAt(2, 46)
+limited(20n)
+assert.equal(tickets.length, 8)
+room = 16
+while (tickets.length < 16) turn()
+assert(tickets.every(([x]) => first(x)))
+
+// Generation that makes no progress for 30 seconds ends in an error, not a silent wait.
+room = Infinity
+limited(1300n)
+assert.equal(tasks.length, 0)
+assert.deepEqual(sent.map(b => [b[3], b.readUInt32BE(4), b.readUInt32BE(8)]).sort((a, b) => a[1] - b[1]),
+  [[6, 45, 2], [6, 46, 2]])
+
+// A section that runs short of tickets now and then must still fail once it stops making progress.
+const plainRequest = host.terrain_request
+let calls = 0
+host.terrain_request = () => ++calls % 8 ? 0 : -15
+pending = true
+sent.length = 0
+tick += 40n
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+requestAt(1, 50)
+pending = x => x === 64
+limited(6000n)
+assert.deepEqual(sent.map(b => [b[3], b.readUInt32BE(4)]), [[6, 50]])
+
+// A section whose chunks keep unloading makes no progress either, so it ends in an error too.
+host.terrain_request = plainRequest
+pending = x => ((x >> 4) & 3) <= Number(tick / 20n % 3n)
+sent.length = 0
+tick += 40n
+wasm = instantiate()
+assert.equal(wasm.calcite_v1_on_load(0n), 0)
+requestAt(1, 48)
+limited(1300n)
+assert.equal(tasks.length, 0)
+assert.deepEqual(sent.map(b => [b[3], b.readUInt32BE(4), b.readUInt32BE(8)]), [[6, 48, 2]])
+pending = false
+console.log('Section overtaking, ticket shortage, and stall timeout passed')
+
+// A server that is always behind drops tasks and messages. Async results still arrive.
+{
+  let op = 70n, beat
+  const plain = host.async_file
+  host.async_file = (ctx, kind, p, n, data, len, target, out) => {
+    assert.equal(memory(p, n).toString(), 'beat')
+    assert.equal(beat, undefined, 'one beat at a time')
+    memory(out, 8).writeBigUInt64LE(++op)
+    beat = [op, BigInt(target)]
+    return 0
+  }
+  const pulse = () => {
+    const [id, target] = beat
+    beat = undefined
+    const input = Buffer.alloc(8)
+    input.writeBigUInt64LE(id)
+    tick++
+    call(input, target, 6)
+  }
+  sent.length = tickets.length = tasks.length = 0
+  tick += 40n
+  wasm = instantiate()
+  assert.equal(wasm.calcite_v1_on_load(0n), 0)
+  pending = first
+  const step = player => call(Buffer.concat([byte(10), compound(tag(4, 'player', be(0), be(player)))]), 6n, 0)
+  step(7)
+  assert.equal(beat, undefined, 'nothing to build yet')
+  for (const [future, x] of [[47, 1n], [48, 2n]]) {
+    const late = Buffer.from(request)
+    late.writeUInt32BE(future, 4)
+    late.writeBigUInt64BE((1n << 36n) | (x << 8n) | 6n, late.length - 9)
+    call(late)
+  }
+  job = undefined
+  assert.equal(beat, undefined, 'a packet alone cannot start a beat')
+  step(7)
+  assert(beat, 'a walking player starts it')
+  step(7)
+  // Newer servers keep the tasks they have no time to run.
+  for (let i = 0; i < 100; i++) {
+    pulse()
+    const owners = tasks.map(([bytes, id]) => id)
+    assert.equal(new Set(owners).size, owners.length, 'one waiting task per section')
+  }
+  assert.equal(tickets.length % 16, 0)
+  assert(tickets.every(([x]) => first(x)))
+  assert.deepEqual(finished(), [48])
+  pending = false
+  for (let i = 0; beat && i < 100; i++) pulse()
+  assert.equal(tasks.length, 0, 'a finished section leaves no task')
+  assert.deepEqual(finished(), [48, 47])
+  assert.equal(beat, undefined, 'the beat stops with the queue')
+  host.async_file = plain
+  tasks.length = sent.length = 0
+  for (const [version, wanted] of [[0x10007, false], [0x10008, true]]) {
+    subscribed.clear()
+    abi = version
+    wasm = instantiate()
+    assert.equal(wasm.calcite_v1_on_load(0n), 0)
+    assert.equal(subscribed.has(6), wanted, 'older servers copy every mob for each step')
+  }
+  console.log('Sections finish without any task or message')
+
+  // Many waiting sections share a fixed number of chunk checks per tick, and each gets its turn.
+  const saved = settings
+  settings = 'requests_per_second = 64\n'
+  tick += 40n
+  tasks.length = sent.length = 0
+  wasm = instantiate()
+  assert.equal(wasm.calcite_v1_on_load(0n), 0)
+  pending = true
+  for (let future = 100; future < 140; future++) {
+    requestAt(1, future)
+  }
+  for (const stop = tick + 20n; tick < stop;) {
+    const before = samples, now = tick
+    tick++
+    for (const task of tasks.filter(task => due.get(task) <= tick)) {
+      tasks.splice(tasks.indexOf(task), 1)
+      call(...task)
+    }
+    assert(samples - before <= 12 * 16, 'bounded chunk checks')
+    assert.equal(tick, now + 1n)
+  }
+  pending = false
+  run()
+  assert.equal(finished().length, 40)
+  ;[settings, tasks.length, sent.length] = [saved, 0, 0]
+  console.log('Chunk checks are spread over ticks')
+}
+
+// Next to a buried column, an open one must not pull the buried block into the palette.
+{
+  const names = ['air', 'grass_block', 'dirt', 'diamond_ore'].map(name => utf('minecraft:' + name))
+  const cells = value => {
+    const packed = Buffer.alloc(2048)
+    for (let i = 0; i < 4096; i++) {
+      const at = (i >> 4) * 8 + 7 - (i >> 1 & 7)
+      packed[at] |= value(i & 15, i >> 8) << (i & 1) * 4
+    }
+    return palette('block_states', 8, names, packed)
+  }
+  const buried = x => x % 4 < 2
+  const saved = [data, settings]
+  data = tag(10, '', compound(tag(3, 'yPos', be(-4)), tag(9, 'sections', byte(10), be(3),
+    compound(tag(1, 'Y', byte(252)), cells(x => 3), biome),
+    compound(tag(1, 'Y', byte(253)), cells((x, y) => buried(x) ? 3 : y === 15 ? 2 : 3), biome),
+    compound(tag(1, 'Y', byte(254)), cells((x, y) => buried(x) && y < 4 ? 1 : 0), biome))))
+  for (const hidden of [true, false]) {
+    sent.length = 0
+    tick += 40n
+    settings = `anti_xray = ${+hidden}\n`
+    wasm = instantiate()
+    assert.equal(wasm.calcite_v1_on_load(0n), 0)
+    call(request)
+    call(...job)
+    run()
+    assert(sent[0].includes('grass_block') && sent[0].includes('minecraft:dirt'))
+    assert.equal(sent[0].includes('diamond_ore'), !hidden)
+  }
+  sent.length = 0
+  ;[data, settings] = saved
+  console.log('Buried blocks stay out of the anti-xray palette')
+}
 
 sent.length = 0
 tick += 20n
@@ -429,6 +650,7 @@ const operations = []
 const operation = Buffer.alloc(8)
 operation.writeBigUInt64LE(55n)
 host.async_file = (ctx, op, p, n, data, len, target, out) => {
+  if (memory(p, n).toString() === 'beat') return -1
   assert.equal(memory(p, n).toString(), 'baked/0000001fffffff06')
   operations.push(op)
   if (op === 0) callback = BigInt(target)
@@ -454,7 +676,7 @@ for (const mode of ['hit', 'old', 'missing', 'wrong position', 'bad length', 'ba
   callback = undefined
   call(request)
   call(...job)
-  call(...tasks.shift())
+  turn()
   assert.notEqual(callback, undefined)
   result = Buffer.concat([byte(10), compound(tag(1, 'ok', byte(1)), tag(7, 'data', be(baked.length), baked))])
   if (mode === 'missing') result = Buffer.alloc(0)
@@ -542,7 +764,7 @@ for (const packed of process.argv.includes('--bake') ? [false, true] : [false]) 
   assert.equal(wasm.calcite_v1_on_load(0n), 0)
   const before = samples
   syncAt(61, 1n)
-  call(...tasks.shift())
+  turn()
   result = Buffer.concat([byte(10), compound(tag(1, 'ok', byte(1)), tag(7, 'data', be(section.length), section))])
   call(operation, callback, 6)
   run()
@@ -572,10 +794,10 @@ for (let id = 1; id <= 5; id++) {
   call(b)
   call(...job)
 }
-for (let i = 0; i < 5; i++) call(...tasks.shift())
+for (let i = 0; i < 5; i++) turn()
 assert.equal(operations.length, 4)
 tick++
-for (let i = 0; i < 5; i++) call(...tasks.shift())
+for (let i = 0; i < 5; i++) turn()
 assert.equal(operations.length, 5)
 call(Buffer.from('001100010000','hex'))
 call(...job)
@@ -678,7 +900,7 @@ for (const mode of ['', 'anti_xray = 1\n']) {
   call(request)
   call(...job)
   tick++
-  call(...tasks.shift())
+  turn()
   const lost = tasks.shift()
   assert(lost)
   tick++
@@ -704,7 +926,7 @@ sent.length = 0
 call(request)
 call(...job)
 tick++
-call(...tasks.shift())
+turn()
 tasks.shift()
 tick += 601n
 const later = Buffer.from(request)
@@ -724,6 +946,7 @@ host.server_players = (ctx, p) => {
   return 88
 }
 host.async_file = (ctx, op, p, n, data, len, target, out) => {
+  if (memory(p, n).toString() === 'beat') return -1
   assert.equal(memory(p, n).toString(), op ? 'flight' : 'route')
   if (op) {
     reports++
@@ -789,14 +1012,14 @@ assert.equal(wasm.calcite_v1_on_load(0n), 0)
 call(request)
 call(...job)
 tick++
-const firstSample = samples
-call(...tasks.shift())
-assert.equal(samples, firstSample + 1)
+const firstRead = reads
+turn()
+assert(reads > firstRead && reads < firstRead + 16)
 tasks.shift()
 tick += 10n
 follow()
 run()
-assert.equal(samples, firstSample + 16)
+assert.equal(reads, firstRead + 16)
 assert.deepEqual(sent.shift(), split)
 console.log('Skipped callback preserved the completed chunk')
 
@@ -816,20 +1039,21 @@ assert.equal(wasm.calcite_v1_on_load(0n), 0)
 call(request)
 call(...job)
 tick++
-const beforeAbort = samples
-call(...tasks.shift())
+const beforeAbort = reads
+turn()
+const completed = reads - beforeAbort
 interrupt = true
 // Enough cutoffs to exhaust the WASM stack if callbacks keep their abandoned frames.
 const cutoffs = 100
 for (let i = 0; i < cutoffs; i++) {
   tick++
-  assert.throws(() => call(...tasks.shift()), abort)
+  assert.throws(() => turn(), abort)
   tick += 2n
   follow()
 }
 interrupt = false
 run()
-assert.equal(samples, beforeAbort + 1 + cutoffs + 16)
+assert.equal(reads, beforeAbort + completed + cutoffs + 16)
 assert.deepEqual(sent[0], recoveredSurface)
 assert.equal(sent.at(-1)[3], 8)
 console.log('Interrupted snapshot restarted with a clean encoder')
