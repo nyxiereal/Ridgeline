@@ -79,11 +79,11 @@ typedef struct {
     int32_t x, z;
     int64_t time, cached_at; // Seconds, then milliseconds.
     unsigned base, len, mask;
-    uint8_t zstd;
+    uint8_t zstd, stored; // Whether it is a zstd frame, and whether it came from a prepared file.
 } Cached;
 static Cached cached[COLUMNS];
 static uint8_t column_arena[COLUMN_ARENA];
-static unsigned column_head, voxy_players;
+static unsigned column_head, voxy_players, plain_voxy;
 
 static Cached *cached_column(uint64_t world, int x, int z) {
     unsigned set = mix(world, x, z) % (COLUMNS / 4) * 4;
@@ -94,7 +94,7 @@ static Cached *cached_column(uint64_t world, int x, int z) {
 }
 
 static Cached *keep_column(uint64_t world, int x, int z, const uint8_t *data, unsigned len, int64_t time,
-                           int64_t now, unsigned mask, int zstd) {
+                           int64_t now, unsigned mask, int zstd, int stored) {
     if (column_head + len > COLUMN_ARENA)
         column_head = 0;
     for (unsigned i = 0; i < COLUMNS; i++)
@@ -109,9 +109,23 @@ static Cached *keep_column(uint64_t world, int x, int z, const uint8_t *data, un
                 c = &set[i];
     }
     memcpy(column_arena + column_head, data, len);
-    *c = (Cached){world, x, z, time, now, column_head, len, mask, zstd};
+    *c = (Cached){world, x, z, time, now, column_head, len, mask, zstd, stored};
     column_head += len;
     return c;
+}
+
+// Encodes the chunk in `tags`, and compresses it unless a player online can't read that.
+static Cached *encode_and_keep(uint64_t world, int x, int z, int64_t now, Config c) {
+    unsigned n = encode_column(c.mask), packed = 0;
+    if (c.compress && !plain_voxy && n > 512) {
+        packed = zstd_frame(column_body, n, section_bytes, sizeof section_bytes);
+        column_cost += 30 * n;
+    }
+    burn(VOXY, column_cost);
+    if (!n)
+        return NULL;
+    return keep_column(world, x, z, packed ? section_bytes : column_body, packed ? packed : n, now / 1000, now, c.mask,
+                       packed != 0, 0);
 }
 
 static int in_view(Session *s, uint64_t world, int x, int z, unsigned radius) {
@@ -120,7 +134,7 @@ static int in_view(Session *s, uint64_t world, int x, int z, unsigned radius) {
 }
 
 // The most one column may cost.
-static unsigned column_fuel(Config c) { return c.mask ? 8500000 : 3500000; }
+static unsigned column_fuel(Config c) { return c.mask ? 9000000 : 4500000; }
 
 // A chunk read for a DH section also serves the Voxy players around it. `tags` holds the chunk.
 static void share_column(uint64_t ctx, uint64_t world, int x, int z, Config c) {
@@ -131,10 +145,7 @@ static void share_column(uint64_t ctx, uint64_t world, int x, int z, Config c) {
     if (!wanted || fuel_left(VOXY) < column_fuel(c) || cached_column(world, x, z) ||
         calcite_v1_server_now_millis(ctx, &now))
         return;
-    unsigned n = encode_column(c.mask);
-    burn(VOXY, column_cost);
-    if (n)
-        keep_column(world, x, z, column_body, n, now / 1000, now, c.mask, 0);
+    encode_and_keep(world, x, z, now, c);
 }
 
 static Cached *read_column(uint64_t ctx, uint64_t world, int x, int z, Config c, int64_t now) {
@@ -147,10 +158,10 @@ static Cached *read_column(uint64_t ctx, uint64_t world, int x, int z, Config c,
         return NULL;
     // The DH sampler may hold its own chunk across ticks.
     tags = column_tags;
-    unsigned len = root(column_snapshot, n, 1) ? encode_column(c.mask) : 0;
+    burn(VOXY, 8 * n);
+    Cached *e = root(column_snapshot, n, 1) ? encode_and_keep(world, x, z, now, c) : NULL;
     tags = chunk_tags;
-    burn(VOXY, 8 * n + column_cost);
-    return len ? keep_column(world, x, z, column_body, len, now / 1000, now, c.mask, 0) : NULL;
+    return e;
 }
 
 // Prepared files hold the 16 columns of one DH section, each a zstd frame.
@@ -241,7 +252,7 @@ static void columns_loaded(uint64_t ctx, unsigned i, unsigned n, int64_t tick) {
     for (unsigned k = 0; k < 16; k++) {
         unsigned len = read_be(file.p + at, 4);
         if (!known_change(w, x + k / 4, z + k % 4, time / 1000))
-            keep_column(world, x + k / 4, z + k % 4, file.p + at + 4, len, time / 1000, now, 0, 1);
+            keep_column(world, x + k / 4, z + k % 4, file.p + at + 4, len, time / 1000, now, 0, 1, 1);
         at += 4 + len;
     }
     missing[m].until = tick + 20;
@@ -504,8 +515,7 @@ static void serve(uint64_t ctx, Session *s, int64_t tick, Config c) {
             goto done; // Sent moments ago and not yet acknowledged by a newer time. The client retries if it is lost.
         if (!type) {
             Cached *e = cached_column(loc.world, x, z);
-            int source = e && e->zstd ? FROM_STORE : FROM_CHUNK;
-            if (e && (e->mask != c.mask || (e->zstd && !disk) || (!w->watched && now - e->cached_at >= c.ttl * 1000)))
+            if (e && (e->mask != c.mask || (e->zstd && !(s->caps & CAP_ZSTD)) || (!w->watched && now - e->cached_at >= c.ttl * 1000)))
                 e = NULL;
             if (!e) {
                 if (disk && prepared(ctx, loc.world, x, z, tick))
@@ -545,7 +555,8 @@ static void serve(uint64_t ctx, Session *s, int64_t tick, Config c) {
                     if (!quota(s, VOXY, tick, c.bandwidth, c))
                         break;
                     spend(s, VOXY, e->len);
-                    if (!send_column(ctx, s, w, want, column_arena + e->base, e->len, e->time, source, e->zstd)) {
+                    if (!send_column(ctx, s, w, want, column_arena + e->base, e->len, e->time,
+                                     e->stored ? FROM_STORE : FROM_CHUNK, e->zstd)) {
                         s->recent[slot].pos = want->pos;
                         s->recent[slot].tick = tick;
                         s->recent[slot].time = e->time;

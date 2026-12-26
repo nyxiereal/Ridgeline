@@ -216,6 +216,49 @@ const tests = {
     writeFileSync('build/lss_column.bin', got[0].body)
   },
 
+  'Columns are zstd frames only while every client reads them'() {
+    const sim = new Sim('compression = 1\n'), p = sim.join('A')
+    sim.chunks = () => land
+    hello(sim, p)
+    sim.run(2)
+    want(sim, p, [[0, 0]])
+    sim.run(2)
+    const packed = one(read(sim, p), 'voxel_column')
+    assert.deepEqual([packed.source, packed.zstd], [0, 1])
+    const body = zstdDecompressSync(packed.body)
+    assert(packed.body.length * 3 < body.length)
+    matches(body)
+    // A client without the zstd capability joins and asks for the same chunk.
+    const q = sim.join('B')
+    hello(sim, q, 1)
+    sim.run(2)
+    want(sim, q, [[0, 0], [1, 0]])
+    sim.run(3)
+    for (const c of only(read(sim, q), 'voxel_column')) {
+      assert.equal(c.zstd, 0)
+      assert.deepEqual(c.body, body)
+    }
+    want(sim, p, [[1, 0]])
+    sim.run(2)
+    assert.equal(one(read(sim, p), 'voxel_column').zstd, 0)
+    // Many sizes and shapes of data go through the encoder.
+    for (let seed = 1; seed < 40; seed++) {
+      let s = seed
+      const random = n => (s = Math.imul(s, 1103515245) + 12345 >>> 0, (s >>> 8) % n), kinds = 1 + random(200)
+      const grid = Array.from({ length: 24 * 4096 }, () => 'my:block_' + (random(9) ? 0 : random(kinds)))
+      sim.chunks = () => chunk({ block: (x, y, z) => grid[(y + 64) * 256 + z * 16 + x] })
+      sim.players.delete(q.id)
+      sim.run()
+      sim.take(p)
+      sim.run(110)
+      want(sim, p, [[seed, 40]])
+      sim.run(2)
+      const c = one(read(sim, p), 'voxel_column')
+      const { sections } = column(c.zstd ? zstdDecompressSync(c.body) : c.body)
+      for (const [y, s] of sections) for (let i = 0; i < 4096; i += 17) assert.equal(s.block(i), grid[(y + 4) * 4096 + i])
+    }
+  },
+
   'Hidden blocks, light and cave biomes stay secret with anti_xray'() {
     const sim = new Sim('anti_xray = 1\n'), p = sim.join('A')
     sim.chunks = () => land

@@ -1,6 +1,6 @@
 SDK ?= ../calcite/plugins/sdk
 CLANG ?= clang
-HEADERS = terrain.h session.h changes.h encode.h lz4.h column.h lss.h flight.h players.h
+HEADERS = terrain.h session.h changes.h encode.h lz4.h column.h zframe.h lss.h flight.h players.h
 EXPORTS = plugin_abi on_load on_call on_unload
 
 build/ridgeline.wasm: ridgeline.c entry.s $(HEADERS) plugin.toml $(SDK)/include/calcite_v1.h

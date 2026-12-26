@@ -333,6 +333,7 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
 #include "encode.h"
 #include "lz4.h"
 #include "column.h"
+#include "zframe.h"
 
 typedef struct {
     uint64_t world, pos;
@@ -1311,7 +1312,7 @@ static void tick_all(uint64_t ctx, int64_t tick) {
                 send_config(ctx, s->conn, s, c);
         }
     }
-    voxy_players = 0;
+    voxy_players = plain_voxy = 0;
     uint64_t updater = 0;
     for (unsigned i = 0; i < SESSIONS; i++) {
         Session *s = &sessions[i];
@@ -1330,6 +1331,7 @@ static void tick_all(uint64_t ctx, int64_t tick) {
         if (!s->voxy)
             continue;
         s->rank = voxy_players++;
+        plain_voxy |= !(s->caps & CAP_ZSTD);
         if (s->asked)
             send_summary(ctx, s);
         // A repeating task follows its player across worlds. Replace one that went missing.
