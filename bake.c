@@ -3,20 +3,70 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <zlib.h>
 #include <zstd.h>
 #include "ridgeline.c"
 
-static int load_column_chunk(FILE *file, unsigned sector, int cx, int cz, unsigned index) {
-    static uint8_t compressed[256 * 4096];
-    uint8_t header[5];
-    if (sector < 2 || fseek(file, (long)sector * 4096, SEEK_SET) ||
-        fread(header, 1, 5, file) != 5 || header[4] != 2)
+typedef struct {
+    uint8_t *data;
+    size_t size;
+} Nbt;
+
+// The only code that knows the region format. Fills out[z * 32 + x] with the chunks marked in
+// `wanted`, or all 1,024 if it is NULL. Missing or damaged chunks stay empty. Free with free_region.
+static int read_region(const char *path, const uint8_t *wanted, Nbt out[1024]) {
+    static uint8_t raw[sizeof snapshot], packed[256 * 4096];
+    uint8_t locations[4096], header[5];
+    memset(out, 0, 1024 * sizeof *out);
+    FILE *file = fopen(path, "rb");
+    if (!file)
         return 0;
-    unsigned size = read_be(header, 4) - 1;
-    uLongf n = sizeof snapshot;
-    if (size > sizeof compressed || fread(compressed, 1, size, file) != size ||
-        uncompress(snapshot, &n, compressed, size) != Z_OK || !prepare(n, 1))
+    int ok = fread(locations, 1, sizeof locations, file) == sizeof locations;
+    for (unsigned i = 0; ok && i < 1024; i++) {
+        unsigned sector = read_be(locations + 4 * i, 3);
+        if ((wanted && !wanted[i]) || sector < 2 || fseek(file, (long)sector * 4096, SEEK_SET) ||
+            fread(header, 1, 5, file) != 5 || header[4] < 1 || header[4] > 3)
+            continue;
+        unsigned size = read_be(header, 4) - 1;
+        if (size > sizeof packed || fread(packed, 1, size, file) != size)
+            continue;
+        size_t n = size;
+        const uint8_t *nbt = packed;
+        if (header[4] != 3) {
+            // Types 1 and 2 are gzip and zlib. Adding 32 to the window size detects either header.
+            z_stream z = {.next_in = packed, .avail_in = size, .next_out = raw, .avail_out = sizeof raw};
+            if (inflateInit2(&z, 15 + 32) != Z_OK)
+                continue;
+            int done = inflate(&z, Z_FINISH) == Z_STREAM_END;
+            n = z.total_out;
+            inflateEnd(&z);
+            if (!done)
+                continue;
+            nbt = raw;
+        }
+        out[i].data = malloc(n);
+        if (!out[i].data) {
+            perror("malloc");
+            exit(1);
+        }
+        memcpy(out[i].data, nbt, n);
+        out[i].size = n;
+    }
+    fclose(file);
+    return ok;
+}
+
+static void free_region(Nbt chunks[1024]) {
+    for (unsigned i = 0; i < 1024; i++)
+        free(chunks[i].data);
+}
+
+static int load_column_chunk(Nbt nbt, int cx, int cz, unsigned index) {
+    if (!nbt.data || nbt.size >= sizeof snapshot)
+        return 0;
+    memcpy(snapshot, nbt.data, nbt.size);
+    if (!prepare(nbt.size, 1))
         return 0;
     Text x = tags[FIELD(1, "xPos")].value, z = tags[FIELD(1, "zPos")].value;
     if (!IS(tags[FIELD(1, "status")].value, "minecraft:full") || x.n != 4 || z.n != 4 ||
@@ -57,17 +107,24 @@ static void compress_section(int level) {
     memcpy(dto, packed, saved);
 }
 
-static int bake(FILE *file, const uint8_t *locations, int sx, int sz, const char *dir, int level) {
+static int bake(const char *region, int sx, int sz, const char *dir, int level) {
+    static Nbt chunks[1024];
+    uint8_t wanted[1024] = {0};
+    int ok = 1;
+#define REGION_INDEX(k) ((((sz * 4 + (k) % 4) & 31) * 32) + ((sx * 4 + (k) / 4) & 31))
+    for (int k = 0; k < 16; k++)
+        wanted[REGION_INDEX(k)] = 1;
+    if (!read_region(region, wanted, chunks))
+        ok = 0;
     count = beams.n = 0;
     memset(slots, 0, sizeof slots);
     for (unsigned k = 0; k < 4096; k++)
         columns[k].n = 0;
-    for (int k = 0; k < 16; k++) {
-        int x = sx * 4 + k / 4, z = sz * 4 + k % 4;
-        unsigned i = (z & 31) * 32 + (x & 31);
-        if (!load_column_chunk(file, read_be(locations + 4 * i, 3), x, z, k))
-            return 0;
-    }
+    for (int k = 0; ok && k < 16; k++)
+        ok = load_column_chunk(chunks[REGION_INDEX(k)], sx * 4 + k / 4, sz * 4 + k % 4, k);
+    free_region(chunks);
+    if (!ok)
+        return 0;
     uint64_t pos = 6 | ((uint64_t)(sx & 0x0fffffff) << 8) | ((uint64_t)(sz & 0x0fffffff) << 36);
     begin_encoding(pos, (int64_t)time(NULL) * 1000);
     if (encode_batch(pos, 100000000) != 1)
@@ -95,20 +152,19 @@ int main(int argc, char **argv) {
     if (sscanf(name, "r.%d.%d.mca%n", &rx, &rz, &used) != 2 || !used || name[used] ||
         rx < -58594 || rz < -58594 || rx > 58594 || rz > 58594)
         return 2;
-    FILE *file = fopen(argv[2], "rb");
-    uint8_t locations[4096];
-    if (!file || fread(locations, 1, sizeof locations, file) != sizeof locations)
+    if (access(argv[2], R_OK)) {
+        perror(argv[2]);
         return 1;
+    }
     if (argc == 5) {
         int x = atoi(argv[3]), z = atoi(argv[4]);
         if (x >> 3 != rx || z >> 3 != rz)
             return 2;
-        return bake(file, locations, x, z, argv[1], 12) ? 0 : 1;
+        return bake(argv[2], x, z, argv[1], 12) ? 0 : 1;
     }
     int total = 0;
     for (int x = 0; x < 8; x++)
         for (int z = 0; z < 8; z++)
-            total += bake(file, locations, rx * 8 + x, rz * 8 + z, argv[1], 17);
-    fclose(file);
+            total += bake(argv[2], rx * 8 + x, rz * 8 + z, argv[1], 17);
     printf("%d %s\n", total, name);
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { deflateSync, zstdDecompressSync } from 'node:zlib'
+import { deflateSync, gzipSync, zstdDecompressSync } from 'node:zlib'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 
 const channel = 'distant_horizons:msg'
@@ -501,11 +501,13 @@ if (process.argv.includes('--bake')) {
     const region = Buffer.alloc(18 * 4096)
     for (let k = 0; k < 16; k++) {
       const x = -4 + (k >> 2), z = 4 + k % 4
-      const chunk = deflateSync(Buffer.concat([snapshot.subarray(0, -1), tag(3, 'xPos', be(x)),
-        tag(3, 'zPos', be(z)), tag(8, 'status', utf('minecraft:full')), byte(0)]))
+      // Cover gzip and zlib, the two compression types that fit this small region file.
+      const type = 1 + k % 2
+      const chunk = (type === 1 ? gzipSync : deflateSync)(Buffer.concat([snapshot.subarray(0, -1),
+        tag(3, 'xPos', be(x)), tag(3, 'zPos', be(z)), tag(8, 'status', utf('minecraft:full')), byte(0)]))
       assert(chunk.length + 5 <= 4096)
       region.writeUInt32BE((k + 2) * 256 + 1, (z * 32 + (x & 31)) * 4)
-      Buffer.concat([be(chunk.length + 1), byte(2), chunk]).copy(region, (k + 2) * 4096)
+      Buffer.concat([be(chunk.length + 1), byte(type), chunk]).copy(region, (k + 2) * 4096)
     }
     writeFileSync(file, region.subarray(0, 17 * 4096))
     assert.equal(execFileSync('build/bake', [dir, file]).toString().trim(), '0 r.-1.0.mca')
