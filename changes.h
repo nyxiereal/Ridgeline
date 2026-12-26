@@ -125,8 +125,6 @@ static void save_stamps(uint64_t ctx, int clean) {
 
 // Runs on the first tick, and again after a fault replaced the plugin's memory.
 static void boot(uint64_t ctx) {
-    if (booted)
-        return;
     int n = calcite_v1_data_read(ctx, CALCITE_V1_DATA_OWNER_GLOBAL, 0, CALCITE_V1_LIFETIME_SAVED, TEXT("changes"),
                                  record, sizeof record);
     if (n >= 25 && n <= (int)sizeof record && record[0] == 10 && record[1] == 3 && record[13] == 7) {

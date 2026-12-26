@@ -43,6 +43,7 @@ const host = {
   // Without the optional grants the plugin relies on events and forgets its record on restart.
   data_read() { return missingCapability },
   data_write() { return missingCapability },
+  data_remove() { return missingCapability },
   world_changes_watch() { return missingCapability },
   world_changes_read() { return missingCapability },
   player_entity() { return -1 },
@@ -815,6 +816,8 @@ assert.equal(wasm.calcite_v1_on_load(0n), 0)
 call(request)
 call(...job)
 tick++
+call(...tasks.shift()) // The first step prepares the tables, the second reads a chunk.
+tick++
 const firstSample = samples
 call(...tasks.shift())
 assert.equal(samples, firstSample + 1)
@@ -842,20 +845,21 @@ assert.equal(wasm.calcite_v1_on_load(0n), 0)
 call(request)
 call(...job)
 tick++
-const beforeAbort = samples
-call(...tasks.shift())
-interrupt = true
 // Enough cutoffs to exhaust the WASM stack if callbacks keep their abandoned frames.
 const cutoffs = 100
 for (let i = 0; i < cutoffs; i++) {
   tick++
+  call(...tasks.shift())
+  interrupt = true
+  tick++
   assert.throws(() => call(...tasks.shift()), abort)
+  interrupt = false
   tick += 2n
   follow()
 }
-interrupt = false
+const beforeRestart = samples
 run()
-assert.equal(samples, beforeAbort + 1 + cutoffs + 16)
+assert.equal(samples, beforeRestart + 4 + 16) // Four lookups to load ahead, then every chunk again.
 assert.deepEqual(sent[0], recoveredSurface)
 assert.equal(sent.at(-1)[3], 8)
 console.log('Interrupted snapshot restarted with a clean encoder')

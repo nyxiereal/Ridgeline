@@ -237,6 +237,8 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
         close_session(ctx, (Text){TEXT("Incompatible protocol version")});
         if (s)
             s->dh = DH_CLOSED;
+        if (s)
+            keep_session(ctx, s);
         return;
     }
     Config c = config(ctx);
@@ -255,6 +257,7 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
                                    .sync_rate = amount(v + 31),
                                    .bandwidth = amount(v + 35)};
             calcite_v1_player_connection(ctx, player, &s->conn);
+            keep_session(ctx, s);
         }
         send_config(ctx, CURRENT, s, c);
     } else if (type == INIT && n >= 6 && read_be(p + 4, 2) == n - 6 && valid_level(p + 6, n - 6, 0)) {
@@ -295,8 +298,10 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
             return;
         j.player = player;
         // A new session config on the same connection opens the session again.
-        if (type == CLOSE && s)
+        if (type == CLOSE && s) {
             s->dh = DH_NONE;
+            keep_session(ctx, s);
+        }
         unsigned slot = JOBS;
         for (unsigned i = 0; i < JOBS; i++) {
             Job *old = &inbox[i].job;
@@ -398,6 +403,54 @@ static int64_t begun;
 // An interrupted WASM call can leave persistent memory between two writes.
 static volatile int sampling;
 static uint32_t update_id;
+
+// What the next instance has to know if this one is replaced after a fault.
+typedef struct {
+    unsigned limit;
+    Job job;
+} Work;
+static int64_t raise_at, lost_until;
+
+static void keep_work(uint64_t ctx, const Job *j) {
+    Work w = {.limit = fuel_limit};
+    if (j)
+        w.job = *j;
+    keep(ctx, CALCITE_V1_DATA_OWNER_GLOBAL, 0, (Text){TEXT("work")}, &w, sizeof w);
+}
+
+// DH waits without a timeout for every answer, so none may get lost with the plugin's memory. The
+// client asks again after this one.
+static void answer_lost(uint64_t ctx, const Job *j) {
+    // The job that was being sampled may be both in the record and in a task that still runs.
+    static uint64_t player;
+    static uint32_t future;
+    uint64_t conn;
+    if (j->type != REQUEST || (j->player == player && j->future == future))
+        return;
+    player = j->player;
+    future = j->future;
+    if (!calcite_v1_player_connection(ctx, j->player, &conn))
+        reject(ctx, conn, j->future, LIMITED);
+}
+
+static int after_fault(int64_t tick) { return !booted || tick < lost_until; }
+
+// Runs on an instance's first tick, with the players online.
+static void resume(uint64_t ctx, const CalciteV1PlayerInfo *online, unsigned n, int64_t tick) {
+    Work w;
+    if (kept(ctx, CALCITE_V1_DATA_OWNER_GLOBAL, 0, (Text){TEXT("work")}, &w, sizeof w)) {
+        // The machine may be too slow or busy for the usual amount of work.
+        fuel_limit = w.limit / 2 < 5000000 ? 5000000 : w.limit / 2;
+        raise_at = tick + 6000;
+        lost_until = tick + 40;
+        answer_lost(ctx, &w.job);
+        calcite_v1_log(ctx, CALCITE_V1_LOG_LEVEL_WARN,
+                       TEXT("Calcite stopped a call. Working in smaller steps for the next 5 minutes"));
+    }
+    keep_work(ctx, NULL);
+    for (unsigned i = 0; i < n; i++)
+        resume_session(ctx, online[i].player, tick);
+}
 
 static int coordinate(uint64_t bits) { return (int)((bits & 0x0fffffff) ^ 0x08000000) - 0x08000000; }
 
@@ -962,8 +1015,11 @@ static int still_waiting(uint64_t ctx, unsigned i, int64_t tick) {
 
 static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
     Pending *q = &queue[i];
-    if (!q->job.player || q->job.player != j->player || q->job.future != j->future || q->job.pos != j->pos)
+    if (!q->job.player || q->job.player != j->player || q->job.future != j->future || q->job.pos != j->pos) {
+        if (after_fault(tick))
+            answer_lost(ctx, j);
         return;
+    }
     q->last_run = tick;
     int64_t now;
     uint64_t conn;
@@ -1039,6 +1095,11 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         for (unsigned k = 0; k < 4096; k++)
             columns[k].n = 0;
         sampling = 0;
+        // Clearing the tables is work enough for this call. Let its chunks load meanwhile.
+        last_step = tick;
+        keep_work(ctx, j);
+        if (c.generation && !q->prefetched && request_chunks(ctx, q, c, 0) < 0)
+            goto failed;
     }
     if (surface_only != (int)c.mask)
         goto failed;
@@ -1063,6 +1124,7 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
                 save_file(ctx, j->pos);
             Entry *e = store(q->world, j->pos, dto, saved, created, surface_only, &beams);
             active = JOBS;
+            keep_work(ctx, NULL);
             if (late && c.updates)
                 mark_stale(q->world, j->pos, 0, tick + c.update_seconds * 20, 0);
             if (deliver(ctx, conn, q, e, tick, c))
@@ -1296,10 +1358,18 @@ static void changed(uint64_t ctx, int64_t tick, unsigned n) {
 static void tick_all(uint64_t ctx, int64_t tick) {
     static CalciteV1PlayerInfo online[SESSIONS];
     Config c = config(ctx);
-    boot(ctx);
+    int size = calcite_v1_server_players(ctx, (uint8_t *)online, sizeof online);
+    if (!booted) {
+        boot(ctx);
+        resume(ctx, online, size > 0 && size <= (int)sizeof online ? size / sizeof *online : 0, tick);
+    }
+    if (fuel_limit < FUEL && tick >= raise_at) {
+        fuel_limit = fuel_limit * 2 < FUEL ? fuel_limit * 2 : FUEL;
+        raise_at = tick + 6000;
+        keep_work(ctx, NULL);
+    }
     if (audited)
         read_changes(ctx, tick, c);
-    int size = calcite_v1_server_players(ctx, (uint8_t *)online, sizeof online);
     for (unsigned i = 0; size > 0 && size <= (int)sizeof online && i < size / sizeof *online; i++) {
         Session *s = session(online[i].player, 0, tick);
         if (!s)
@@ -1384,7 +1454,15 @@ int32_t calcite_v1_on_load(uint64_t ctx) {
     return rc;
 }
 int32_t calcite_v1_on_unload(uint64_t ctx) {
+    // A reload drops these requests.
+    for (unsigned i = 0; i < JOBS; i++) {
+        if (inbox[i].job.player)
+            answer_lost(ctx, &inbox[i].job);
+        if (queue[i].job.player)
+            answer_lost(ctx, &queue[i].job);
+    }
     save_stamps(ctx, 1);
+    calcite_v1_data_remove(ctx, CALCITE_V1_DATA_OWNER_GLOBAL, 0, CALCITE_V1_LIFETIME_SESSION, TEXT("work"));
     return 0;
 }
 
@@ -1490,8 +1568,11 @@ int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n)
         if (j.type == REQUEST) {
             while (slot < JOBS && (inbox[slot].job.player != j.player || inbox[slot].job.receipt != j.receipt))
                 slot++;
-            if (slot == JOBS)
+            if (slot == JOBS) {
+                if (after_fault(tick))
+                    answer_lost(ctx, &j);
                 return 0;
+            }
             j = inbox[slot].job;
         }
         uint64_t world = 0;

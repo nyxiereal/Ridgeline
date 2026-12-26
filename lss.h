@@ -134,7 +134,7 @@ static int in_view(Session *s, uint64_t world, int x, int z, unsigned radius) {
 }
 
 // The most one column may cost.
-static unsigned column_fuel(Config c) { return c.mask ? 9000000 : 4500000; }
+static unsigned column_fuel(Config c) { return c.mask ? lower(9000000, fuel_limit) : 4500000; }
 
 // A chunk read for a DH section also serves the Voxy players around it. `tags` holds the chunk.
 static void share_column(uint64_t ctx, uint64_t world, int x, int z, Config c) {
@@ -142,7 +142,7 @@ static void share_column(uint64_t ctx, uint64_t world, int x, int z, Config c) {
     int wanted = 0;
     for (unsigned i = 0; voxy_players && !wanted && i < SESSIONS; i++)
         wanted = sessions[i].player && sessions[i].voxy && in_view(&sessions[i], world, x, z, c.radius);
-    if (!wanted || fuel_left(VOXY) < column_fuel(c) || cached_column(world, x, z) ||
+    if (!wanted || fuel_left(DH) < column_fuel(c) || cached_column(world, x, z) ||
         calcite_v1_server_now_millis(ctx, &now))
         return;
     encode_and_keep(world, x, z, now, c);
@@ -293,6 +293,7 @@ static void lss_receive(uint64_t ctx, Text name, const uint8_t *p, unsigned n, i
         memset(s->recent, 0, sizeof s->recent);
         calcite_v1_player_connection(ctx, player, &s->conn);
         send_session(ctx, CURRENT, s, c);
+        keep_session(ctx, s);
     } else if (!c.voxy) {
         return;
     } else if (is_column_request(name)) {
@@ -300,8 +301,8 @@ static void lss_receive(uint64_t ctx, Text name, const uint8_t *p, unsigned n, i
         if (in.bad || count > WANTS || in.n != count * 16)
             return;
         if (!s->voxy) {
-            // Only a client that saw a session config sends this. A fault erased its session.
-            // Send plain columns, which every client reads.
+            // Only a client that saw a session config sends this. Without the persistence capability
+            // a fault erases its session. Send plain columns, which every client reads.
             s->voxy = 1;
             s->caps = CAP_COLUMNS;
             calcite_v1_player_connection(ctx, player, &s->conn);
@@ -331,7 +332,11 @@ static void lss_receive(uint64_t ctx, Text name, const uint8_t *p, unsigned n, i
         s->ask_z = z;
         s->ask_r = r;
         s->ask_world = hash;
-        s->asked = s->summaries = 1;
+        s->asked = 1;
+        if (!s->summaries) {
+            s->summaries = 1;
+            keep_session(ctx, s);
+        }
     } else if (equal(name, LSS("far_player_prefs"))) {
         unsigned view = in_number(&in, 1), max = in_int(&in), min = in_int(&in), share = in_number(&in, 1),
                  reach = in_int(&in);
@@ -344,6 +349,7 @@ static void lss_receive(uint64_t ctx, Text name, const uint8_t *p, unsigned n, i
         s->view_min = min;
         s->share_max = reach;
         s->roster_at = 0;
+        keep_session(ctx, s);
     }
     // client_info names the client's data version. Identities are strings, so nothing depends on it.
 }

@@ -571,16 +571,59 @@ const tests = {
     assert.equal(one(got, 'response').future, 6)
   },
 
-  'A client keeps working after a fault replaced the plugin'() {
-    const sim = new Sim(), p = sim.join('A')
+  'Clients keep what they agreed to after a fault or a reload'() {
+    for (const restart of ['fault', 'reload']) {
+      const sim = new Sim('requests_per_second = 20\nupdate_seconds = 1\ncompression = 1\n'), a = sim.join('A'), b = sim.join('B')
+      sim.chunks = () => land
+      config(sim, a)
+      hello(sim, b)
+      sim.run(2)
+      sim.take(a)
+      for (let i = 0; i < 6; i++) ask(sim, a, 50 + i, i, 0)
+      // Early enough that every section still waits, and the first is being sampled.
+      sim.run(restart === 'fault' ? 5 : 1)
+      const before = only(read(sim, a), 'response').map(r => r.future)
+      sim[restart]()
+      sim.run(12)
+      const warned = (sim.log ?? []).filter(l => l.startsWith('Calcite stopped a call')).length
+      assert.equal(warned, restart === 'fault' ? 1 : 0)
+      const after = read(sim, a), lost = only(after, 'error')
+      assert(lost.every(e => e.code === 0))
+      assert.deepEqual([...before, ...lost.map(e => e.future)].sort(), [50, 51, 52, 53, 54, 55], 'every request has one answer')
+      // The client doesn't say hello again.
+      want(sim, b, [[0, 0]])
+      ask(sim, a, 70, 0, 0)
+      sim.run(150)
+      assert.equal(one(read(sim, b), 'voxel_column').zstd, 1)
+      assert.equal(only(read(sim, a), 'response').filter(r => r.future === 70).length, 1)
+      sim.edit(1n, 5, 64, 5)
+      sim.run(150)
+      assert.equal(one(read(sim, b), 'dirty_columns').length, 1)
+      assert.equal(only(read(sim, a), 'update').length, 1)
+    }
+  },
+
+  'Both protocols keep going with the smaller limit after several faults'() {
+    const sim = new Sim('requests_per_second = 20\nslices_per_tick = 96\ncolumns_per_tick = 16\n'), a = sim.join('A'), b = sim.join('B')
+    sim.chunks = () => land
+    config(sim, a)
+    hello(sim, b)
+    sim.run(2)
+    for (let i = 0; i < 4; i++) { sim.fault(); sim.run(45) }
+    read(sim, a)
+    for (let i = 0; i < 5; i++) ask(sim, a, i, i, 3)
+    want(sim, b, Array.from({ length: 200 }, (_, i) => [-(i % 20) - 1, -Math.floor(i / 20) - 1]))
+    sim.run(400)
+    assert.equal(only(read(sim, a), 'response').length, 5)
+    assert.equal(only(read(sim, b), 'voxel_column').length, 200)
+  },
+
+  'Without the persistence capability Voxy clients still get columns after a fault'() {
+    const sim = new Sim('', { saved: null }), p = sim.join('A')
     sim.chunks = () => land
     hello(sim, p)
     sim.run(2)
-    // Calcite makes a new instance and doesn't call on_load again. Its tasks stay.
-    const tasks = new Map(sim.tasks)
-    const load = sim.start
-    load.call(sim)
-    sim.tasks = tasks
+    sim.fault()
     sim.take(p)
     want(sim, p, [[0, 0]])
     sim.run(12)

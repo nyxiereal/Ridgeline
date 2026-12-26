@@ -173,6 +173,56 @@ static Session *session(uint64_t player, int create, int64_t tick) {
     return free;
 }
 
+// Clients introduce themselves once per connection, so what they said is kept with the player in a
+// record that outlives a fault or a reload. It goes when they log out.
+#define AGREED_VERSION 1
+typedef struct {
+    uint8_t version, dh, voxy, caps, summaries, prefs, view, share;
+    unsigned view_max, view_min, share_max;
+    DhConfig client;
+} Agreed;
+
+static int keep(uint64_t ctx, unsigned owner, uint64_t key, Text name, const void *p, unsigned n) {
+    uint8_t nbt[300] = {10, 7, 0, 4, 'd', 'a', 't', 'a', 0, 0, n >> 8, n};
+    __builtin_memcpy(nbt + 12, p, n);
+    return calcite_v1_data_write(ctx, owner, key, CALCITE_V1_LIFETIME_SESSION, name.p, name.n, nbt, n + 13);
+}
+
+static int kept(uint64_t ctx, unsigned owner, uint64_t key, Text name, void *p, unsigned n) {
+    uint8_t nbt[300];
+    if (calcite_v1_data_read(ctx, owner, key, CALCITE_V1_LIFETIME_SESSION, name.p, name.n, nbt, sizeof nbt) !=
+        (int)n + 13)
+        return 0;
+    __builtin_memcpy(p, nbt + 12, n);
+    return 1;
+}
+
+static void keep_session(uint64_t ctx, Session *s) {
+    Agreed a = {AGREED_VERSION, s->dh, s->voxy, s->caps, s->summaries, s->prefs, s->view, s->share,
+                s->view_max, s->view_min, s->share_max, s->client};
+    keep(ctx, CALCITE_V1_DATA_OWNER_PLAYER, s->player, (Text){TEXT("agreed")}, &a, sizeof a);
+}
+
+static void resume_session(uint64_t ctx, uint64_t player, int64_t tick) {
+    Agreed a;
+    Session *s;
+    if (!kept(ctx, CALCITE_V1_DATA_OWNER_PLAYER, player, (Text){TEXT("agreed")}, &a, sizeof a) ||
+        a.version != AGREED_VERSION || !(s = session(player, 1, tick)))
+        return;
+    s->dh = a.dh;
+    s->voxy = a.voxy;
+    s->caps = a.caps;
+    s->summaries = a.summaries;
+    s->prefs = a.prefs;
+    s->view = a.view;
+    s->share = a.share;
+    s->view_max = a.view_max;
+    s->view_min = a.view_min;
+    s->share_max = a.share_max;
+    s->client = a.client;
+    calcite_v1_player_connection(ctx, player, &s->conn);
+}
+
 static int lower(int a, int b) { return a < b ? a : b; }
 static int is_nether(Text name) { return IS(name, "minecraft:the_nether"); }
 
@@ -221,7 +271,7 @@ static DhConfig dh_agreed(Config c, Session *s, Text world) {
 // two protocols share this many estimated instructions per tick.
 #define FUEL 15000000u
 enum { DH, VOXY };
-static unsigned fuel[2];
+static unsigned fuel[2], fuel_limit = FUEL;
 static int64_t fuel_tick = -1, wanted[2] = {-100, -100};
 
 static void fuel_at(int64_t tick) {
@@ -231,9 +281,13 @@ static void fuel_at(int64_t tick) {
 }
 
 static unsigned fuel_left(unsigned kind) {
-    unsigned left = fuel[DH] + fuel[VOXY] < FUEL ? FUEL - fuel[DH] - fuel[VOXY] : 0;
+    unsigned left = fuel[DH] + fuel[VOXY] < fuel_limit ? fuel_limit - fuel[DH] - fuel[VOXY] : 0;
+    int both = fuel_tick - wanted[!kind] <= 2;
+    // Half of a reduced limit is too little for one step, so the protocols take turns.
+    if (both && fuel_limit < FUEL)
+        return (fuel_tick & 1) == kind ? left : 0;
     // While both have work, each keeps to its half after its first step.
-    if (!fuel[kind] || fuel_tick - wanted[!kind] > 2)
+    if (!both || !fuel[kind])
         return left;
     unsigned own = fuel[kind] < FUEL / 2 ? FUEL / 2 - fuel[kind] : 0;
     return own < left ? own : left;

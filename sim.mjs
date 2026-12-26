@@ -60,13 +60,22 @@ export class Sim {
     this.ticks = 100n
     this.next = 1000n
     this.entities = new Map()
+    this.session = new Map() // Records that last until the server stops.
+    this.start()
+  }
+
+  // After a fault Calcite makes a new instance and doesn't load it. Tasks and records stay.
+  fault() { this.wasm = new WebAssembly.Instance(module, { calcite_v1: this.host() }).exports }
+
+  reload() {
+    this.wasm.calcite_v1_on_unload(0n)
     this.start()
   }
 
   start() {
     this.tasks.clear()
     this.queue.length = 0
-    this.wasm = new WebAssembly.Instance(module, { calcite_v1: this.host() }).exports
+    this.fault()
     this.events = new Set()
     this.channels = new Set()
     assert.equal(this.wasm.calcite_v1_on_load(0n), 0)
@@ -155,14 +164,17 @@ export class Sim {
         return 40 + rows.length * 56
       },
       data_read: (ctx, owner, key, life, p, n, out, cap) => {
-        const v = this.saved?.get(this.text(p, n))
+        const v = life ? this.session.get(`${owner}:${key}:${this.text(p, n)}`) : this.saved?.get(this.text(p, n))
         return !this.saved ? MISSING_CAPABILITY : v ? v.copy(this.memory(out, cap)) : NOT_FOUND
       },
       data_write: (ctx, owner, key, life, p, n, data, size) => {
         if (!this.saved) return MISSING_CAPABILITY
-        this.saved.set(this.text(p, n), Buffer.from(this.memory(data, size)))
+        const bytes = Buffer.from(this.memory(data, size))
+        if (life) this.session.set(`${owner}:${key}:${this.text(p, n)}`, bytes)
+        else this.saved.set(this.text(p, n), bytes)
         return 0
       },
+      data_remove: (ctx, owner, key, life, p, n) => this.session.delete(`${owner}:${key}:${this.text(p, n)}`) ? 0 : NOT_FOUND,
       terrain_top_y: (ctx, world, x, z, map, out) => {
         this.memory(out, 4).writeInt32LE(64)
         return this.pending.has(`${world}:${x >> 4}:${z >> 4}`) ? PENDING : 0
