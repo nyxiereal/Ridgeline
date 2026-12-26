@@ -886,6 +886,19 @@ const tests = {
     writeFileSync('build/lz4.bin', small)
   },
 
+  'Terrain that keeps changing still reaches a DH client with a low bandwidth limit'() {
+    const sim = new Sim('requests_per_second = 20\nslices_per_tick = 96\nupdate_seconds = 1\n'), p = sim.join('A')
+    sim.chunks = () => land
+    config(sim, p, { bandwidth: 20 })
+    sim.run(2)
+    for (let i = 0; i < 4; i++) ask(sim, p, i, i, 0)
+    // Flowing water next to every section, far faster than one of them is sent.
+    for (let t = 0; t < 600; t++) { for (let i = 0; i < 4; i++) sim.edit(1n, i * 64 + 5, 62, 5); sim.run(1) }
+    const got = read(sim, p)
+    assert.deepEqual(only(got, 'response').map(r => r.future), [0, 1, 2, 3])
+    assert(sim.reads < 16 * 30, `${sim.reads} chunk reads`)
+  },
+
   'DH bandwidth limits spread a section over time'() {
     const time = (settings, change) => {
       const sim = new Sim(settings), p = sim.join('A')

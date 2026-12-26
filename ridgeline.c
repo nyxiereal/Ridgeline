@@ -349,6 +349,7 @@ typedef struct {
     Beams beams;
     unsigned base, mask;
     uint64_t version;
+    uint8_t old; // The terrain changed since. Only a transfer that already began may still use it.
 } Entry;
 static Entry cache[CACHE];
 static unsigned victim, head;
@@ -360,19 +361,16 @@ static Entry *store(uint64_t world, uint64_t pos, const uint8_t *data, unsigned 
                     int64_t timestamp, unsigned mask, const Beams *metadata) {
     if (head + len > ARENA)
         head = 0;
-    Entry *e = 0;
     for (unsigned i = 0; i < CACHE; i++) {
         Entry *entry = &cache[i];
+        // A transfer that began with the previous copy finishes with it.
         if (entry->world == world && entry->pos == pos)
-            e = entry;
+            entry->old = 1;
         if (entry->base < head + len && head < entry->base + entry->len)
             entry->len = 0;
     }
-    if (!e) {
-        e = &cache[victim++ % CACHE];
-        memset(e, 0, sizeof *e);
-    }
-    e->len = 0;
+    Entry *e = &cache[victim++ % CACHE];
+    memset(e, 0, sizeof *e);
     e->world = world;
     e->pos = pos;
     e->time = e->cached_at = timestamp;
@@ -986,7 +984,7 @@ static void loaded(uint64_t ctx, unsigned i, unsigned n) {
         !timestamp || timestamp > (uint64_t)now || read_be(data + len - 16, 8) != timestamp)
         return;
     for (unsigned k = 0; k < CACHE; k++)
-        if (cache[k].world == q->world && cache[k].pos == q->job.pos && cache[k].len &&
+        if (cache[k].world == q->world && cache[k].pos == q->job.pos && cache[k].len && !cache[k].old &&
             cache[k].time > (int64_t)timestamp)
             return;
     World *w = world_of(ctx, q->world);
@@ -1011,6 +1009,33 @@ static int still_waiting(uint64_t ctx, unsigned i, int64_t tick) {
     }
     finish(i);
     return 0;
+}
+
+// Under a bandwidth limit a player's sections go out one after another, so the first arrives early.
+static int behind(Pending *q, Config c, Text level, int64_t tick) {
+    if (!dh_agreed(c, session(q->job.player, 0, tick), level).bandwidth)
+        return 0;
+    for (unsigned k = 0; k < JOBS; k++)
+        if (queue[k].job.player == q->job.player && queue[k].version && queue[k].order < q->order)
+            return 1;
+    return 0;
+}
+
+// Whether a job leaves the sampler to others: it is being sent already, or its player still has
+// three sections on the way.
+static int held_back(unsigned i, int64_t tick) {
+    static uint8_t held[JOBS];
+    static int64_t last = -1;
+    if (tick != last) {
+        last = tick;
+        for (unsigned k = 0; k < JOBS; k++) {
+            unsigned sending = 0;
+            for (unsigned m = 0; queue[k].job.player && m < JOBS; m++)
+                sending += queue[m].version && queue[m].job.player == queue[k].job.player;
+            held[k] = sending > 2;
+        }
+    }
+    return held[i] || queue[i].version;
 }
 
 static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
@@ -1041,16 +1066,28 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
 
     int disk = disk_enabled(c, (Text){j->level, j->len});
     if (active != i) {
+        Entry *ready = NULL;
         for (unsigned k = 0; k < CACHE; k++) {
             Entry *e = &cache[k];
-            if (e->world == q->world && e->pos == j->pos && e->mask == c.mask && e->len &&
-                (q->version == e->version || now - e->cached_at < c.ttl * 1000)) {
-                if (deliver(ctx, conn, q, e, tick, c))
-                    finish(i);
-                else if (schedule(ctx, i, 1))
-                    goto failed;
-                return;
+            if (e->world != q->world || e->pos != j->pos || e->mask != c.mask || !e->len)
+                continue;
+            if (q->version == e->version) {
+                ready = e;
+                break;
             }
+            if (!e->old && now - e->cached_at < c.ttl * 1000)
+                ready = e;
+        }
+        if (q->version != (ready ? ready->version : 0)) {
+            q->version = ready ? ready->version : 0;
+            q->offset = 0;
+        }
+        if (ready) {
+            if (!behind(q, c, (Text){j->level, j->len}, tick) && deliver(ctx, conn, q, ready, tick, c))
+                finish(i);
+            else if (schedule(ctx, i, 1))
+                goto failed;
+            return;
         }
         if (q->file && tick >= q->file_deadline)
             q->file = 0;
@@ -1073,9 +1110,14 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
                 return;
             goto failed;
         }
+        if (held_back(i, tick)) {
+            if (!schedule(ctx, i, 5))
+                return;
+            goto failed;
+        }
         // A newly arrived request must not jump ahead of a sleeping retry.
         for (unsigned k = 0; k < JOBS; k++) {
-            if (!queue[k].job.player || queue[k].order >= q->order)
+            if (!queue[k].job.player || queue[k].order >= q->order || held_back(k, tick))
                 continue;
             if (!still_waiting(ctx, k, tick))
                 continue;
@@ -1127,7 +1169,9 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
             keep_work(ctx, NULL);
             if (late && c.updates)
                 mark_stale(q->world, j->pos, 0, tick + c.update_seconds * 20, 0);
-            if (deliver(ctx, conn, q, e, tick, c))
+            q->version = e->version;
+            q->offset = 0;
+            if (!behind(q, c, (Text){j->level, j->len}, tick) && deliver(ctx, conn, q, e, tick, c))
                 finish(i);
             else if (schedule(ctx, i, 1))
                 goto failed;
@@ -1168,6 +1212,15 @@ static void refresh(uint64_t ctx, int64_t tick) {
             if (!s->player || s->dh != DH_READY || (e->only && e->only != s->player) ||
                 !dh_agreed(c, s, world_text(w)).updates)
                 continue;
+            unsigned busy = 0;
+            while (busy < JOBS && (queue[busy].job.player != s->player || queue[busy].job.pos != e->pos ||
+                                   queue[busy].world != e->world || !queue[busy].version))
+                busy++;
+            if (busy < JOBS) {
+                // The previous copy is still on its way to this player.
+                e->due = tick + 20;
+                break;
+            }
             Job j = {.type = UPDATE, .pos = e->pos, .player = s->player, .len = w->len,
                      .future = ++update_id | 0x80000000u};
             memcpy(j.level, w->name, w->len);
@@ -1209,7 +1262,7 @@ static void touch(uint64_t ctx, World *w, int x, int z, int64_t tick, int urgent
     }
     for (unsigned k = 0; k < CACHE; k++)
         if (cache[k].world == w->id && cache[k].pos == pos)
-            cache[k].len = 0;
+            cache[k].old = 1;
     if (!c.updates)
         return;
     for (unsigned i = 0; !urgent && i < JOBS; i++)
@@ -1242,7 +1295,7 @@ static void read_changes(uint64_t ctx, int64_t tick, Config c) {
             w->floor = now_second(ctx);
             for (unsigned k = 0; k < CACHE; k++)
                 if (cache[k].world == w->id)
-                    cache[k].len = 0;
+                    cache[k].old = 1;
             for (unsigned k = 0; k < COLUMNS; k++)
                 if (cached[k].world == w->id)
                     cached[k].len = 0;
