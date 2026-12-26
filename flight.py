@@ -20,6 +20,19 @@ def key(x, z):
     return 6 | ((x & 0xfffffff) << 8) | ((z & 0xfffffff) << 36)
 
 
+def saved_chunks(server):
+    """The folder of the Overworld's region files, whichever format the world is kept in."""
+    overworld = server / 'world/dimensions/minecraft/overworld'
+    try:
+        pin = (server / 'world/storage/pin.txt').read_text()
+    except FileNotFoundError:
+        return overworld / 'region'
+    provider = dict(line.split('=', 1) for line in pin.splitlines() if '=' in line).get('provider')
+    if provider != 'aragonite':
+        raise SystemExit(f'The world is kept by the storage plugin {provider}, whose files this cannot read')
+    return overworld / 'storage/aragonite'
+
+
 def folders(cache):
     """The DH folder, and the Voxy one when the server has it."""
     voxy = cache / 'voxy'
@@ -31,7 +44,7 @@ def encode(region, cache, x, z):
     targets = folders(cache)
     if all((folder / name).exists() for folder in targets):
         return True
-    source = region / f'r.{x >> 3}.{z >> 3}.mca'
+    source = region / f"r.{x >> 3}.{z >> 3}.{'arag' if region.name == 'aragonite' else 'mca'}"
     if not source.exists():
         return False
     # Link only complete sections. A concurrent live write takes precedence.
@@ -158,7 +171,7 @@ class Planner:
 def run(server):
     files = server / 'plugins/ridgeline/files'
     cache = files / 'baked'
-    region = server / 'world/dimensions/minecraft/overworld/region'
+    region = saved_chunks(server)
     cache.mkdir(parents=True, exist_ok=True)
     planner = Planner(cache)
     print(f'Loaded {len(planner.known)} sections', flush=True)

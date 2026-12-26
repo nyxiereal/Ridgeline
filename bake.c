@@ -1,4 +1,4 @@
-// Run one process per Anvil region. Only the terrain reader and wire encoder are linked.
+// Run one process per region. Only the terrain reader and wire encoder are linked.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,18 +7,48 @@
 #include <zlib.h>
 #include <zstd.h>
 #include "ridgeline.c"
+#ifdef ARAGONITE
+#include "tools/reader.h"
+#endif
 
 typedef struct {
     uint8_t *data;
     size_t size;
 } Nbt;
 
-// The only code that knows the region format. Fills out[z * 32 + x] with the chunks marked in
+static int ends_with(const char *s, const char *end) {
+    size_t n = strlen(s), m = strlen(end);
+    return n >= m && !strcmp(s + n - m, end);
+}
+
+static void copy_nbt(Nbt *to, const uint8_t *data, size_t n) {
+    to->data = malloc(n);
+    if (!to->data) {
+        perror("malloc");
+        exit(1);
+    }
+    memcpy(to->data, data, n);
+    to->size = n;
+}
+
+#ifdef ARAGONITE
+static void take_chunk(void *chunks, int i, const uint8_t *nbt, size_t n) { copy_nbt((Nbt *)chunks + i, nbt, n); }
+#endif
+
+// The only code that knows the region formats. Fills out[z * 32 + x] with the chunks marked in
 // `wanted`, or all 1,024 if it is NULL. Missing or damaged chunks stay empty. Free with free_region.
 static int read_region(const char *path, const uint8_t *wanted, Nbt out[1024]) {
     static uint8_t raw[sizeof snapshot], packed[256 * 4096];
     uint8_t locations[4096], header[5];
     memset(out, 0, 1024 * sizeof *out);
+    if (ends_with(path, ".arag")) {
+#ifdef ARAGONITE
+        return !ag_read_chunks(path, wanted, take_chunk, out);
+#else
+        fprintf(stderr, "%s: build the baker with ARAGONITE=<its source folder> to read this\n", path);
+        exit(2);
+#endif
+    }
     FILE *file = fopen(path, "rb");
     if (!file)
         return 0;
@@ -45,13 +75,7 @@ static int read_region(const char *path, const uint8_t *wanted, Nbt out[1024]) {
                 continue;
             nbt = raw;
         }
-        out[i].data = malloc(n);
-        if (!out[i].data) {
-            perror("malloc");
-            exit(1);
-        }
-        memcpy(out[i].data, nbt, n);
-        out[i].size = n;
+        copy_nbt(&out[i], nbt, n);
     }
     fclose(file);
     return ok;
@@ -186,7 +210,7 @@ int main(int argc, char **argv) {
     const char *name = strrchr(argv[2], '/');
     int rx, rz, used = 0;
     name = name ? name + 1 : argv[2];
-    if (sscanf(name, "r.%d.%d.mca%n", &rx, &rz, &used) != 2 || !used || name[used] ||
+    if (sscanf(name, "r.%d.%d%n", &rx, &rz, &used) != 2 || (strcmp(name + used, ".mca") && strcmp(name + used, ".arag")) ||
         rx < -58594 || rz < -58594 || rx > 58594 || rz > 58594)
         return 2;
     if (access(argv[2], R_OK)) {

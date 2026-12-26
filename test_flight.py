@@ -3,7 +3,7 @@ import unittest
 from concurrent.futures import Future
 from pathlib import Path
 
-from flight import BATCH, Planner, encode, key
+from flight import BATCH, Planner, encode, key, saved_chunks
 
 
 REGION = Path(__file__).resolve().parent / 'build/region/r.-1.0.mca'
@@ -15,6 +15,17 @@ class FlightTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.cache = Path(directory.name)
         self.planner = Planner(self.cache)
+
+    def test_saved_chunks_follow_the_pin_record(self):
+        overworld = self.cache / 'world/dimensions/minecraft/overworld'
+        self.assertEqual(saved_chunks(self.cache), overworld / 'region')
+        pin = self.cache / 'world/storage/pin.txt'
+        pin.parent.mkdir(parents=True)
+        pin.write_text('calcite storage pin\nformat=1\nprovider=aragonite\n')
+        self.assertEqual(saved_chunks(self.cache), overworld / 'storage/aragonite')
+        pin.write_text('calcite storage pin\nformat=1\nprovider=other\n')
+        with self.assertRaises(SystemExit):
+            saved_chunks(self.cache)
 
     def test_direction_and_turn(self):
         p = self.planner

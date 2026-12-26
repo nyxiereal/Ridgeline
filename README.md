@@ -128,7 +128,7 @@ Calcite lets plugins hold 16 terrain tickets for 100 ticks by default, which lim
 
 Calcite can generate the area around a player in parallel. For a 256-chunk radius, round the player's block coordinates to multiples of 64 and set the center with `/pregen center X Z`. Run `/pregen shape square`, `/pregen radius 4096` and `/pregen start`. Wait for completion. This covers 262,144 chunks, including the corners of the request area.
 
-Build the cache from a saved copy of that Overworld. The helper needs zlib, libzstd and a native Clang toolchain. Set `REGION` to the copy's `dimensions/minecraft/overworld/region` directory and `SERVER` to the Calcite server directory. Use a fresh destination for each build. The native helper compresses each of the eight DH arrays as an independent Zstandard frame. A 256-chunk test area took about 1.4 GiB. Actual size depends on the terrain. Files for Voxy hold the 16 chunk columns of a section and come on top.
+Build the cache from a saved copy of that Overworld. The helper needs zlib, libzstd and a native Clang toolchain. Set `REGION` to the copy's `dimensions/minecraft/overworld/region` directory and `SERVER` to the Calcite server directory. Use a fresh destination for each build. For a world kept by the Aragonite storage plugin, set `REGION` to the copy's `dimensions/minecraft/overworld/storage/aragonite`, build with `make build/bake ARAGONITE=<its source folder>` and look for `r.*.arag` below. The native helper compresses each of the eight DH arrays as an independent Zstandard frame. A 256-chunk test area took about 1.4 GiB. Actual size depends on the terrain. Files for Voxy hold the 16 chunk columns of a section and come on top.
 
 ```sh
 set -eu
@@ -148,7 +148,7 @@ Ridgeline reads up to four files per tick and sends them as they are. It saves l
 
 ## Follow moving players
 
-On a local Linux server with the default world path, build `build/bake` as above. Install Python 3 and `inotifywait` from inotify-tools. Start the helper alongside Calcite with `python3 flight.py "$SERVER"`. It reads saved Overworld region files and writes the plugin cache. Only Calcite generates chunks and saves the world.
+On a local Linux server with the default world path, build `build/bake` as above. Install Python 3 and `inotifywait` from inotify-tools. Start the helper alongside Calcite with `python3 flight.py "$SERVER"`. It reads saved Overworld region files, Anvil's or Aragonite's as the world's `storage/pin.txt` says, and writes the plugin cache. Only Calcite generates chunks and saves the world.
 
 Set `flight_prefetch = 1`, `generation = 1`, `baked_overworld = 1` and `anti_xray = 0` in the plugin config and restart Calcite.
 
