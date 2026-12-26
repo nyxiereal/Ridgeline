@@ -122,6 +122,7 @@ static int post(uint64_t ctx, Job *j) {
                                    (uint8_t *)j, sizeof *j, 0);
 }
 
+// Clients queue a section again after LIMITED or FAR_AWAY, and give it up after REJECTED.
 enum { LIMITED, FAR_AWAY, REJECTED, SPLIT_UP, DISABLED, BOUNDS };
 
 static void reject(uint64_t ctx, uint64_t conn, uint32_t future, unsigned reason) {
@@ -316,7 +317,7 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
             return;
         }
         if (calcite_v1_player_connection(ctx, j.player, &inbox[slot].connection)) {
-            reject(ctx, CURRENT, j.future, REJECTED);
+            reject(ctx, CURRENT, j.future, FAR_AWAY);
             return;
         }
         j.receipt = ++receipt;
@@ -324,8 +325,9 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
         inbox[slot].sent = tick;
         inbox[slot].expires = tick + 600;
         if (post(ctx, &j)) {
+            // A player on the way to another dimension is in no region.
             inbox[slot].job.player = 0;
-            reject(ctx, CURRENT, j.future, REJECTED);
+            reject(ctx, CURRENT, j.future, FAR_AWAY);
         }
     }
 }
@@ -677,7 +679,7 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
     if (schedule(ctx, free_slot, j->type == UPDATE ? 5 : 1)) {
         finish(free_slot);
         if (request)
-            reject(ctx, conn, j->future, REJECTED);
+            reject(ctx, conn, j->future, FAR_AWAY);
     }
 }
 
@@ -876,7 +878,7 @@ static void recover_tasks(uint64_t ctx, int64_t tick) {
         Job *waiting = &inbox[i].job;
         if (waiting->player && tick - inbox[i].sent > 8) {
             if (tick > inbox[i].expires) {
-                reject(ctx, inbox[i].connection, waiting->future, REJECTED);
+                reject(ctx, inbox[i].connection, waiting->future, LIMITED);
                 waiting->player = 0;
             } else {
                 inbox[i].sent = tick;
@@ -952,7 +954,7 @@ static int still_waiting(uint64_t ctx, unsigned i, int64_t tick) {
         if (tick <= q->deadline)
             return 1;
         if (q->job.type == REQUEST)
-            reject(ctx, conn, q->job.future, REJECTED);
+            reject(ctx, conn, q->job.future, LIMITED);
     }
     finish(i);
     return 0;
@@ -976,8 +978,10 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         reason = FAR_AWAY;
         goto failed;
     }
-    if (tick > q->deadline || calcite_v1_server_now_millis(ctx, &now))
+    if (tick > q->deadline || calcite_v1_server_now_millis(ctx, &now)) {
+        reason = LIMITED;
         goto failed;
+    }
 
     int disk = disk_enabled(c, (Text){j->level, j->len});
     if (active != i) {
