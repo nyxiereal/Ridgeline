@@ -42,6 +42,9 @@ export function chunk({ block = () => 'minecraft:air', biome = () => 'minecraft:
 }
 
 export class Sim {
+  // Called with every message the plugin sends.
+  get sent() { return Sim.sent }
+
   constructor(settings = '', { audit = true, saved = new Map(), files = new Map(), now = 1_800_000_000_000 } = {}) {
     Object.assign(this, { settings, audit, saved, files, now })
     this.worlds = new Map([[1n, 'minecraft:overworld'], [2n, 'minecraft:the_nether'], [3n, 'minecraft:the_end'],
@@ -96,6 +99,7 @@ export class Sim {
         if (!to) return NOT_FOUND
         assert(this.channels.has(name), name)
         assert(size <= 1 << 20, 'Calcite refuses payloads over 1 MiB')
+        this.sent?.(name, this.memory(data, size))
         to.got.push([name, Buffer.from(this.memory(data, size)), this.ticks])
         return 0
       },

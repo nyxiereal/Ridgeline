@@ -1,6 +1,6 @@
 // Both protocols against one simulated server: every message, limits, bad input and several players.
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import { be, byte, compound, tag, utf } from './nbt.mjs'
 import { be64, chunk, Sim } from './sim.mjs'
@@ -900,6 +900,18 @@ function lz4(b) {
   }
   assert.equal(at + 4, b.length)
   return Buffer.from(out)
+}
+
+// Verify.java and VerifyLss.java decode samples of every message with the clients' own classes.
+rmSync('build/messages', { recursive: true, force: true })
+mkdirSync('build/messages', { recursive: true })
+const samples = new Map()
+Sim.sent = (name, b) => {
+  const type = name === DH ? 'dh_' + (b.readUInt16BE(2)) : name.slice(4), seen = samples.get(type) ?? samples.set(type, new Set()).get(type)
+  const key = b.length + b.subarray(0, 64).toString('hex')
+  if (seen.has(key) || seen.size === 20) return
+  seen.add(key)
+  writeFileSync(`build/messages/${type}.${seen.size}`, b)
 }
 
 const chosen = process.argv.slice(2).find(a => !a.startsWith('--')) ?? ''
