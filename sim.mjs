@@ -6,7 +6,7 @@ import { be, byte, compound, palette, tag, utf } from './nbt.mjs'
 const module = await WebAssembly.compile(readFileSync('build/ridgeline.wasm'))
 const CURRENT = 9n << 56n
 const EVENT = 0, TASK = 2, MESSAGE = 3, ASYNC = 6
-const MISSING_CAPABILITY = -7, NOT_FOUND = -9, PENDING = -18, BUDGET = -15
+const MISSING_CAPABILITY = -7, NOT_FOUND = -9, PENDING = -18, BUDGET = -15, OUT_OF_REGION = -11
 
 // Builds a saved chunk from a function that names the block at each position.
 export function chunk({ block = () => 'minecraft:air', biome = () => 'minecraft:plains', sky = () => 15, lamp = () => 0,
@@ -184,7 +184,7 @@ export class Sim {
         this.tickets.push([world, x >> 4, z >> 4])
         return 0
       },
-      chunk_at: (ctx, world, x, z, out) => { this.reading = [world, x, z]; return u64(out, 8) },
+      chunk_at: (ctx, world, x, z, out) => { if (this.elsewhere?.(x, z)) return OUT_OF_REGION; this.reading = [world, x, z]; return u64(out, 8) },
       chunk_nbt_read: (ctx, handle, out) => {
         this.data = this.chunks(...this.reading)
         this.reads++

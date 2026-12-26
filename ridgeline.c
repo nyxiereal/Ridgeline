@@ -789,6 +789,8 @@ static Text file_result(uint64_t ctx, uint64_t op, uint8_t *result, unsigned cap
 
 #include "lss.h"
 
+#define OUT_OF_REACH -2
+
 static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices) {
     Job *j = &q->job;
     int x = coordinate(j->pos >> 8) * 64, z = coordinate(j->pos >> 36) * 64;
@@ -808,11 +810,12 @@ static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices) {
             return -1;
         uint64_t handle, buffer;
         MARK("chunk lookup");
+        // Without whole_world, chunks far from the player can belong to another region for a while.
         if (calcite_v1_chunk_at(ctx, q->world, cx, cz, &handle))
-            return -1;
+            return OUT_OF_REACH;
         MARK("chunk snapshot");
         if (calcite_v1_chunk_nbt_read(ctx, handle, &buffer))
-            return -1;
+            return OUT_OF_REACH;
         MARK("scratch read");
         int n = calcite_v1_scratch_read(ctx, buffer, 0, sizeof snapshot, snapshot, sizeof snapshot);
         calcite_v1_scratch_free(ctx, buffer);
@@ -1152,6 +1155,8 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         int result = progress(ctx, q, c, tick);
         if (result < 0) {
             MARK("failed");
+            if (result == OUT_OF_REACH)
+                reason = LIMITED;
             goto failed;
         }
         if (result && dirty) {
@@ -1191,20 +1196,25 @@ failed:
 static void refresh(uint64_t ctx, int64_t tick) {
     if (!stale_count)
         return;
-    unsigned free = 0, asked = 0;
+    unsigned free = 0, asked = 0, updating = 0;
     for (unsigned i = 0; i < JOBS; i++) {
         free += !queue[i].job.player;
         asked += queue[i].job.player && queue[i].job.type == REQUEST;
+        updating += queue[i].job.player && queue[i].job.type == UPDATE;
     }
     if (free > 4)
         free = 4;
     Config c = config(ctx);
+    // While clients still ask for terrain, growth, fluids and commands get one update every two
+    // seconds, the oldest first. It goes ahead of the requests.
+    static int64_t slipped = -40;
+    Stale *oldest = NULL;
+    for (unsigned k = 0; asked && !updating && tick - slipped >= 40 && k < 512; k++)
+        if (stale[k].pos && !stale[k].urgent && tick >= stale[k].due && (!oldest || stale[k].due < oldest->due))
+            oldest = &stale[k];
     for (unsigned k = 0; k < 512 && free; k++) {
         Stale *e = &stale[k];
-        if (!e->pos || tick < e->due)
-            continue;
-        // Growth and flowing water can wait while clients still ask for terrain, but not forever.
-        if (!e->urgent && asked && tick < e->due + 1200)
+        if (!e->pos || tick < e->due || (!e->urgent && asked && e != oldest))
             continue;
         World *w = world_of(ctx, e->world);
         for (; w && free && e->next < SESSIONS; e->next++) {
@@ -1226,6 +1236,13 @@ static void refresh(uint64_t ctx, int64_t tick) {
             memcpy(j.level, w->name, w->len);
             enqueue(ctx, &j, e->world, tick);
             free--;
+            if (e == oldest) {
+                slipped = tick;
+                // Every job has a different order, and those of requests start at 1.
+                for (unsigned i = 0; i < JOBS; i++)
+                    if (queue[i].job.player == s->player && queue[i].job.future == update_id)
+                        queue[i].order = 0;
+            }
         }
         if (!w || e->next == SESSIONS) {
             e->pos = 0;

@@ -895,8 +895,22 @@ const tests = {
     // Flowing water next to every section, far faster than one of them is sent.
     for (let t = 0; t < 600; t++) { for (let i = 0; i < 4; i++) sim.edit(1n, i * 64 + 5, 62, 5); sim.run(1) }
     const got = read(sim, p)
-    assert.deepEqual(only(got, 'response').map(r => r.future), [0, 1, 2, 3])
+    assert.deepEqual(only(got, 'response').map(r => r.future).sort(), [0, 1, 2, 3])
     assert(sim.reads < 16 * 30, `${sim.reads} chunk reads`)
+  },
+
+  'A DH client may ask again for a chunk that is out of reach'() {
+    const sim = new Sim(), p = sim.join('A')
+    sim.chunks = () => land
+    sim.elsewhere = x => x === 2
+    config(sim, p)
+    ask(sim, p, 1, 0, 0)
+    sim.run(40)
+    assert.equal(one(read(sim, p), 'error').code, 0)
+    sim.elsewhere = null
+    ask(sim, p, 2, 0, 0)
+    sim.run(60)
+    assert.equal(one(read(sim, p), 'response').future, 2)
   },
 
   'DH bandwidth limits spread a section over time'() {

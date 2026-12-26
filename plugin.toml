@@ -1,5 +1,5 @@
 id = "ridgeline"
 name = "Ridgeline"
 version = "0.4.0"
-api_version = "1.11"
-capabilities = ["modded_clients", "world_write", "events", "files", "persistence", "action_audit"]
+api_version = "1.20"
+capabilities = ["modded_clients", "world_write", "events", "files", "persistence", "action_audit", "whole_world"]

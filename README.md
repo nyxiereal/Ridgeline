@@ -33,7 +33,7 @@ Copy `build/ridgeline.wasm` and `build/ridgeline.toml` into the server's `plugin
 
 ```toml
 [plugins.ridgeline]
-grant = ["modded_clients", "world_write", "events", "files", "persistence", "action_audit"]
+grant = ["modded_clients", "world_write", "events", "files", "persistence", "action_audit", "whole_world"]
 ```
 
 | Capability | Used for |
@@ -42,10 +42,11 @@ grant = ["modded_clients", "world_write", "events", "files", "persistence", "act
 | `world_write` | Asking Calcite to load or generate chunks. Ridgeline never edits blocks |
 | `events` | Noticing edits by players, pistons, falling blocks and explosions at once |
 | `files` | Terrain prepared on disk |
+| `whole_world` | Reading chunks in any region. Calcite splits a world into regions when players are far apart, and without this each player can only get terrain close by |
 | `persistence` | Remembering across restarts when chunks changed, and what clients agreed to if Calcite stops a call |
 | `action_audit` | Reading Calcite's record of every block change, including commands, growth and fluids |
 
-The last two are optional. Without `action_audit` Ridgeline only notices the listed events, and clients check their terrain again when they return. Enable distant generation in the DH client. LSS and VSS need no settings.
+`persistence` and `action_audit` are optional. Without `action_audit` Ridgeline only notices the listed events, and clients check their terrain again when they return. Enable distant generation in the DH client. LSS and VSS need no settings.
 
 ## Settings
 
@@ -115,7 +116,7 @@ Calcite stops a plugin call after 10 ms of processor time or 20 million instruct
 
 Calcite lets plugins hold 16 terrain tickets for 100 ticks by default, which limits how fast new terrain can generate. Raise `plugin-terrain-tickets` and lower `plugin-terrain-ready-ticks` in `calcite.properties` to go faster. This affects every plugin that reads terrain.
 
-- One DH section spans 16 chunks. Ridgeline samples one section at a time and queues up to 80. While requests wait, updates for growth and fluids can wait up to a minute longer. A client's sections are sent in order, and one with three on the way waits before more are sampled for it. A section that is being sampled times out after 600 ticks.
+- One DH section spans 16 chunks. Ridgeline samples one section at a time and queues up to 80. While requests wait, growth, fluids and commands get one update every two seconds, the oldest first. A client's sections are sent in order, and one with three on the way waits before more are sampled for it. A section that is being sampled times out after 600 ticks.
 - The memory caches hold 128 DH sections and 1,024 Voxy columns, in 16 MiB each.
 - Ridgeline remembers the last change of up to 32,768 chunks. The record is saved when the server stops cleanly. After a crash, clients check their terrain again.
 - Up to 256 players can have a session. A client may send 128 messages per tick.
