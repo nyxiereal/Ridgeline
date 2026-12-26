@@ -37,6 +37,7 @@ const snapshot = tag(10, '', compound(tag(3, 'yPos', be(-4)), tag(9, 'sections',
 let data = snapshot, settings = ''
 
 const flight = 0x464c5954n
+const missingCapability = -7
 let scheduled = 0
 const host = {
   log() {},
@@ -44,10 +45,20 @@ const host = {
   async_file() { return -1 },
   async_result() { return -1 },
   channel_register(ctx, p, n, mask) {
-    assert.equal(memory(p, n).toString(), channel)
+    const name = memory(p, n).toString()
+    assert(name === channel || name.startsWith('lss:'))
     assert.equal(mask, 16)
     return 0
   },
+  custom_payload_channel(ctx, p) { return memory(p, channel.length).write(channel) },
+  // Without the optional grants the plugin relies on events and forgets its record on restart.
+  data_read() { return missingCapability },
+  data_write() { return missingCapability },
+  world_changes_watch() { return missingCapability },
+  world_changes_read() { return missingCapability },
+  player_entity() { return -1 },
+  entity_snapshot() { return -1 },
+  entity_nbt_read() { return -1 },
   invocation_input(ctx, p, n) {
     assert.equal(n, input.length)
     return input.copy(memory(p, n))
@@ -76,8 +87,11 @@ const host = {
     return n
   },
   world_by_name(ctx, p, n, out) {
-    assert.equal(memory(p, n).toString(), world)
-    memory(out, 8).writeBigUInt64LE(worldId())
+    const name = memory(p, n).toString()
+    // The plugin looks up the three vanilla dimensions as it starts.
+    const vanilla = ['minecraft:overworld', 'minecraft:the_nether', 'minecraft:the_end'].indexOf(name)
+    if (vanilla < 0) assert.equal(name, world)
+    memory(out, 8).writeBigUInt64LE(vanilla < 0 ? worldId() : BigInt(vanilla + 1))
   },
   server_now_millis(ctx, out) { memory(out, 8).writeBigUInt64LE(1234567890n) },
   server_tick(ctx, out) { memory(out, 8).writeBigUInt64LE(tick) },
@@ -118,8 +132,9 @@ function call(data, target = 0n, kind = 3) {
   input = data
   assert.equal(wasm.calcite_v1_on_call(target ? 2n : 1n, kind, target, data.length), 0)
 }
-const config = Buffer.alloc(43)
-config.writeUInt32BE(0x110004)
+// DH 3.4.1's defaults, with the distances raised past the plugin's limits.
+const config = Buffer.concat([be(0x110004), byte(0), be(4096), be(0), be(0), be(0), be(100),
+  byte(1), be(4096), byte(1), be(4096), be(100), be(0)])
 call(config)
 assert.equal(sent[0].length, 43)
 assert.equal(sent[0][4], 2)
@@ -275,6 +290,9 @@ assert.deepEqual(sent.filter(b=>b[3]===8).map(b=>b.readUInt32BE(4)),[21,22])
 console.log('FIFO order passed')
 sent.length = 0
 
+// Closing ended the session, so the client announces its settings again.
+call(config)
+assert.equal(sent.shift()[3], 4)
 const explosion = Buffer.concat([byte(10), compound(tag(4, 'world', be(0), be(1)),
   tag(9, 'blocks', byte(11), be(2), be(3), be(125), be(65), be(66),
     be(3), be(131), be(65), be(69)))])
@@ -412,8 +430,8 @@ console.log('Batched snapshots, identical terrain and prefetch order passed')
 
 sent.length = 0
 tick += 20n
-requestAt(63, 51)
-requestAt(64, 52)
+requestAt(64, 51)
+requestAt(65, 52)
 assert.equal(tasks.length, 1)
 assert.equal(sent.length, 1)
 assert.equal(sent[0][3], 6)
@@ -422,13 +440,20 @@ assert.equal(sent[0].readUInt32BE(8), 1)
 call(Buffer.from('001100010000','hex'))
 call(...job)
 assert.equal(tasks.length, 0)
-console.log('256-chunk section center limit passed')
+console.log('256-chunk section edge limit passed')
 
 let callback, result, writeCallback
 const operations = []
 const operation = Buffer.alloc(8)
 operation.writeBigUInt64LE(55n)
+let columnFiles = 0
 host.async_file = (ctx, op, p, n, data, len, target, out) => {
+  if (memory(p, n).toString() === 'baked/voxy/0000001fffffff06') {
+    // An edit also deletes the columns prepared for Voxy.
+    assert.equal(op, 3)
+    columnFiles++
+    return 0
+  }
   assert.equal(memory(p, n).toString(), 'baked/0000001fffffff06')
   operations.push(op)
   if (op === 0) callback = BigInt(target)
@@ -485,9 +510,11 @@ for (const mode of ['hit', 'old', 'missing', 'wrong position', 'bad length', 'ba
   assert.deepEqual(sent.shift(), expected)
   assert.equal(sent.shift()[3], 8)
   if (mode === 'missing') {
+    columnFiles = 0
     call(event, 15n, 0)
     call(operation, writeCallback, 6)
     assert.deepEqual(operations, [0, 1, 3, 3])
+    assert.equal(columnFiles, 1)
     run()
   }
 }

@@ -75,8 +75,8 @@ static unsigned parse(unsigned type, Text name, unsigned depth) {
     return index;
 }
 
-static int root(unsigned n, int named) {
-    cursor = snapshot;
+static int root(const uint8_t *data, unsigned n, int named) {
+    cursor = data;
     limit = cursor + n;
     ntags = 1;
     bad = 0;
@@ -113,29 +113,25 @@ static int compare(Text a, Text b) {
 }
 
 // Mixed string and compound palettes wrap strings in a compound under the empty key.
-static int state_name(unsigned t, Name *name) {
-    name->n = 0;
+// Returns the number of properties, sorted by name into `order`, or -1 for a malformed entry.
+static int state_parts(unsigned t, Text *block, unsigned order[32]) {
     unsigned id = tags[t].type == 8 ? t : FIELD(t, "id");
     if (!id)
         id = FIELD(t, "");
     if (!id)
         id = FIELD(t, "Name");
     if (tags[id].type != 8 || !tags[id].value.n)
-        return 0;
-    Text block = tags[id].value;
-    if (IS(block, "minecraft:air") || IS(block, "minecraft:cave_air") || IS(block, "minecraft:void_air"))
-        return add(name, (Text){TEXT("AIR")});
-    if (!add(name, block))
-        return 0;
+        return -1;
+    *block = tags[id].value;
     unsigned props = FIELD(t, "properties");
     if (!props)
         props = FIELD(t, "Properties");
-    if (!props || !tags[props].count)
-        return 1;
-    unsigned order[32], n = 0;
+    if (!props)
+        return 0;
+    unsigned n = 0;
     CHILDREN(i, props) {
         if (n >= 32 || tags[i].type != 8)
-            return 0;
+            return -1;
         unsigned j = n++;
         while (j && compare(tags[order[j - 1]].name, tags[i].name) > 0) {
             order[j] = order[j - 1];
@@ -143,9 +139,30 @@ static int state_name(unsigned t, Name *name) {
         }
         order[j] = i;
     }
+    return n;
+}
+
+static int is_air(Text block) {
+    return IS(block, "minecraft:air") || IS(block, "minecraft:cave_air") || IS(block, "minecraft:void_air");
+}
+
+// Distant Horizons writes minecraft:oak_log_STATE_{axis:x}.
+static int state_name(unsigned t, Name *name) {
+    Text block;
+    unsigned order[32];
+    name->n = 0;
+    int n = state_parts(t, &block, order);
+    if (n < 0)
+        return 0;
+    if (is_air(block))
+        return add(name, (Text){TEXT("AIR")});
+    if (!add(name, block))
+        return 0;
+    if (!n)
+        return 1;
     if (!add(name, (Text){TEXT("_STATE_")}))
         return 0;
-    for (unsigned i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++) {
         Tag *prop = &tags[order[i]];
         if (!add(name, (Text){TEXT("{")}) || !add(name, prop->name) || !add(name, (Text){TEXT(":")}) ||
             !add(name, prop->value) || !add(name, (Text){TEXT("}")}))
@@ -299,7 +316,7 @@ static void collect_beacons(int cx, int cz) {
 }
 
 static int prepare(unsigned n, int sky) {
-    if (!root(n, 1))
+    if (!root(snapshot, n, 1))
         return 0;
     unsigned list = FIELD(1, "sections"), y = FIELD(1, "yPos");
     if (!list || tags[y].type != 3)

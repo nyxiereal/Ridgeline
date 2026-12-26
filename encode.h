@@ -4,13 +4,14 @@ static unsigned saved, part, field, cell, offset, previous, points, steps, modes
 static int64_t created;
 
 // Five terrain arrays, two 4096-byte metadata arrays, a palette and the fixed trailer.
+#define DH_LZ4 1
 #define DH_ZSTD_BLOCK 4
 
 static int valid_section(const uint8_t *data, unsigned len) {
     if (len < 33 || data[len - 21] != 3)
         return 0;
     unsigned mode = data[len - 20];
-    if (mode && mode != DH_ZSTD_BLOCK)
+    if (mode && mode != DH_LZ4 && mode != DH_ZSTD_BLOCK)
         return 0;
     unsigned at = 12;
     for (unsigned i = 0; i < 8; i++) {
@@ -20,8 +21,8 @@ static int valid_section(const uint8_t *data, unsigned len) {
         at += 4;
         if (!n || n > len - at)
             return 0;
-        if (mode == DH_ZSTD_BLOCK) {
-            if (n < 9 || read_be(data + at, 4) != 0x28b52ffd)
+        if (mode) {
+            if (n < 9 || read_be(data + at, 4) != (mode == DH_LZ4 ? 0x04224d18 : 0x28b52ffd))
                 return 0;
         } else if ((i == 5 || i == 6) && n != 4096)
             return 0;
