@@ -24,7 +24,7 @@ static uint64_t in_number(In *in, unsigned n) {
         in->bad = 1;
         return 0;
     }
-    uint64_t v = read_be(in->p, n);
+    uint64_t v = n == 8 ? __builtin_bswap64(load(in->p)) : read_be(in->p, n);
     in->p += n;
     in->n -= n;
     return v;
@@ -114,24 +114,13 @@ static Cached *keep_column(uint64_t world, int x, int z, const uint8_t *data, un
     return c;
 }
 
-// Both protocols draw on one allowance of chunk snapshots, the most expensive step.
-static int64_t read_tick = -1;
-static unsigned reads;
-
-static void count_read(int64_t tick) {
-    if (read_tick != tick) {
-        read_tick = tick;
-        reads = 0;
-    }
-    reads++;
-}
-
-static unsigned reads_at(int64_t tick) { return read_tick == tick ? reads : 0; }
-
 static int in_view(Session *s, uint64_t world, int x, int z, unsigned radius) {
     return s->world == world && __builtin_fabs(x * 16.0 + 8 - s->x) <= radius * 16.0 + 512 &&
            __builtin_fabs(z * 16.0 + 8 - s->z) <= radius * 16.0 + 512;
 }
+
+// The most one column may cost.
+static unsigned column_fuel(Config c) { return c.mask ? 8500000 : 3500000; }
 
 // A chunk read for a DH section also serves the Voxy players around it. `tags` holds the chunk.
 static void share_column(uint64_t ctx, uint64_t world, int x, int z, Config c) {
@@ -139,9 +128,11 @@ static void share_column(uint64_t ctx, uint64_t world, int x, int z, Config c) {
     int wanted = 0;
     for (unsigned i = 0; voxy_players && !wanted && i < SESSIONS; i++)
         wanted = sessions[i].player && sessions[i].voxy && in_view(&sessions[i], world, x, z, c.radius);
-    if (!wanted || cached_column(world, x, z) || calcite_v1_server_now_millis(ctx, &now))
+    if (!wanted || fuel_left(VOXY) < column_fuel(c) || cached_column(world, x, z) ||
+        calcite_v1_server_now_millis(ctx, &now))
         return;
     unsigned n = encode_column(c.mask);
+    burn(VOXY, column_cost);
     if (n)
         keep_column(world, x, z, column_body, n, now / 1000, now, c.mask, 0);
 }
@@ -158,6 +149,7 @@ static Cached *read_column(uint64_t ctx, uint64_t world, int x, int z, Config c,
     tags = column_tags;
     unsigned len = root(column_snapshot, n, 1) ? encode_column(c.mask) : 0;
     tags = chunk_tags;
+    burn(VOXY, 8 * n + column_cost);
     return len ? keep_column(world, x, z, column_body, len, now / 1000, now, c.mask, 0) : NULL;
 }
 
@@ -311,7 +303,6 @@ static void lss_receive(uint64_t ctx, Text name, const uint8_t *p, unsigned n, i
         memset(s->done, 0, sizeof s->done);
         s->wants = count;
         s->next = 0;
-        s->last_batch = tick;
     } else if (equal(name, LSS("region_summary_req"))) {
         unsigned version = in_number(&in, 1), len = in_int(&in);
         if (version != 1 || !len || len > 150 || len > in.n)
@@ -375,7 +366,9 @@ static void send_summary(uint64_t ctx, Session *s) {
     int64_t last = 0;
     for (int i = 0; i < side * side; i++) {
         // -1 vouches for nothing. A region without a recorded change is as old as the record.
-        int64_t v = !w->watched ? -1 : tiles[i] > w->floor ? tiles[i] : w->floor;
+        int64_t v = tiles[i] > w->floor ? tiles[i] : w->floor;
+        if (!w->watched)
+            v = -1;
         zigzag(v - last);
         last = v;
     }
@@ -410,19 +403,34 @@ static void column_changed(World *w, int x, int z, int64_t due) {
 }
 
 static void broadcast_changes(uint64_t ctx, Config c, int64_t tick) {
-    if (!changed_n || (tick < broadcast_at && changed_n < 4096))
-        return;
-    for (unsigned i = 0; c.updates && i < SESSIONS; i++) {
-        Session *s = &sessions[i];
+    static struct {
+        uint32_t world;
+        int32_t x, z;
+    } batch[8192];
+    static unsigned batch_n, next = SESSIONS;
+    if (next == SESSIONS) {
+        if (!changed_n || (tick < broadcast_at && changed_n < 4096))
+            return;
+        batch_n = 0;
+        for (unsigned k = 0; k < 8192; k++)
+            if (changed_columns[k].world)
+                memcpy(&batch[batch_n++], &changed_columns[k], sizeof *batch);
+        memset(changed_columns, 0, sizeof changed_columns);
+        changed_n = 0;
+        next = c.updates ? 0 : SESSIONS;
+    }
+    // A large batch for many players takes several ticks.
+    for (unsigned left = 60000; next < SESSIONS && left; next++) {
+        Session *s = &sessions[next];
         if (!s->player || !s->voxy)
             continue;
+        left -= batch_n < left ? batch_n : left;
         World *w = world_of(ctx, s->world);
         static int64_t positions[8192];
         unsigned n = 0;
-        for (unsigned k = 0; w && k < 8192; k++)
-            if (changed_columns[k].world == w->hash &&
-                in_view(s, s->world, changed_columns[k].x, changed_columns[k].z, c.radius))
-                positions[n++] = (int64_t)changed_columns[k].x << 32 | (uint32_t)changed_columns[k].z;
+        for (unsigned k = 0; w && k < batch_n; k++)
+            if (batch[k].world == w->hash && in_view(s, s->world, batch[k].x, batch[k].z, c.radius))
+                positions[n++] = (int64_t)batch[k].x << 32 | (uint32_t)batch[k].z;
         if (!n)
             continue;
         begin();
@@ -431,8 +439,6 @@ static void broadcast_changes(uint64_t ctx, Config c, int64_t tick) {
             put(positions[k], 8);
         send_on(ctx, s->conn, LSS("dirty_columns"));
     }
-    memset(changed_columns, 0, sizeof changed_columns);
-    changed_n = 0;
 }
 
 static int send_column(uint64_t ctx, Session *s, World *w, Want *want, const uint8_t *body, unsigned len,
@@ -474,7 +480,7 @@ static void serve(uint64_t ctx, Session *s, int64_t tick, Config c) {
     unsigned share = c.columns / players;
     if (!share)
         share = (s->rank + (uint64_t)tick) % players < c.columns;
-    unsigned looks = 96, tickets = 16, more = share;
+    unsigned looks = players < 16 ? 96 : 1536 / players, tickets = 16, more = share;
     struct {
         int64_t pos;
         uint8_t type;
@@ -520,12 +526,10 @@ static void serve(uint64_t ctx, Session *s, int64_t tick, Config c) {
                 } else if (rc)
                     type = NOT_GENERATED;
                 else {
-                    // Leave the snapshot allowance to DH while it is short, but never starve.
-                    if (!more || (more < share && reads_at(tick) >= c.columns) ||
-                        !quota(s, VOXY, tick, c.bandwidth, c))
+                    wanted[VOXY] = tick;
+                    if (!more || fuel_left(VOXY) < column_fuel(c) || !quota(s, VOXY, tick, c.bandwidth, c))
                         continue;
                     more--;
-                    count_read(tick);
                     e = read_column(ctx, loc.world, x, z, c, now);
                     if (!e)
                         type = NOT_GENERATED;

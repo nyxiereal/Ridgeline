@@ -58,7 +58,8 @@ static unsigned cell_index(unsigned i) {
     }
 }
 
-static int encode_batch(uint64_t pos, unsigned budget) {
+// Stops once `budget` runs and columns are written, and leaves what it did not use.
+static int encode_batch(uint64_t pos, unsigned *budget) {
     packet = dto;
     output_limit = sizeof dto;
     end = saved;
@@ -71,28 +72,50 @@ static int encode_batch(uint64_t pos, unsigned budget) {
         unsigned size = part ? 64 : 62 * 62;
         while (cell < size) {
             Column *c = &columns[cell_index(cell++)];
-            if (!field)
-                varint(c->n);
-            else
-                for (unsigned i = 0; i < c->n; i++) {
-                    Run r = c->runs[i];
-                    unsigned delta = r.bottom + r.height - previous;
-                    if (field == 1)
-                        varint((r.id << 2) | (r.light ? 2 : 0) | (delta != 0));
-                    if (field == 2)
-                        varint(r.height);
-                    if (field == 3 && delta)
-                        varint((delta << 1) ^ (0u - (delta >> 31)));
-                    if (field == 4 && r.light)
-                        put(r.light, 1);
-                    previous = r.bottom;
-                }
-            if (overflow)
+            // No field takes more than three bytes per run.
+            if (output_limit - end < c->n * 3 + 3)
                 return -1;
+            uint8_t *out = dto + end;
+            unsigned from = previous;
+            Run *r = c->runs, *stop = r + c->n;
+#define EMIT(value)                                                                                                    \
+    do {                                                                                                               \
+        unsigned v = value;                                                                                            \
+        for (; v >= 128; v >>= 7)                                                                                      \
+            *out++ = v | 128;                                                                                          \
+        *out++ = v;                                                                                                    \
+    } while (0)
+            switch (field) {
+            case 0:
+                EMIT(c->n);
+                break;
+            case 1:
+                for (; r < stop; from = r++->bottom)
+                    EMIT((r->id << 2) | (r->light ? 2 : 0) | (unsigned)(r->bottom + r->height != (int)from));
+                break;
+            case 2:
+                for (; r < stop; r++)
+                    EMIT(r->height);
+                break;
+            case 3:
+                for (; r < stop; from = r++->bottom) {
+                    unsigned delta = r->bottom + r->height - from;
+                    if (delta)
+                        EMIT((delta << 1) ^ (0u - (delta >> 31)));
+                }
+                break;
+            default:
+                for (; r < stop; r++)
+                    if (r->light)
+                        *out++ = r->light;
+            }
+            if (field && c->n)
+                previous = c->runs[c->n - 1].bottom;
+            end = out - dto;
             unsigned cost = field ? c->n + 1 : 1;
-            if (cost >= budget)
+            if (cost >= *budget)
                 goto pause;
-            budget -= cost;
+            *budget -= cost;
         }
         cell = previous = 0;
         if (++field == 5) {
@@ -113,9 +136,9 @@ static int encode_batch(uint64_t pos, unsigned budget) {
         points = points * 31 + hash;
         steps = steps * 31 + 9;
         modes *= 31;
-        if (c->n + 1 >= budget)
+        if (c->n + 1 >= *budget)
             goto pause;
-        budget -= c->n + 1;
+        *budget -= c->n + 1;
     }
     unsigned hash = (unsigned)pos ^ (pos >> 32);
     hash = ((hash * 31 + points) * 17 + steps) * 43 + modes;
@@ -151,6 +174,7 @@ static int encode_batch(uint64_t pos, unsigned budget) {
     saved = end;
     return 1;
 pause:
+    *budget = 0;
     saved = end;
     return 0;
 }

@@ -735,11 +735,13 @@ static Text file_result(uint64_t ctx, uint64_t op, uint8_t *result, unsigned cap
 
 #include "lss.h"
 
-static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices, unsigned *work, int64_t tick) {
+static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices) {
     Job *j = &q->job;
     int x = coordinate(j->pos >> 8) * 64, z = coordinate(j->pos >> 36) * 64;
     static unsigned first_beam;
     if (!reading) {
+        if (fuel_left(DH) < 3000000)
+            return 0;
         int cx = x / 16 + (int)chunk / 4, cz = z / 16 + (int)chunk % 4;
         int32_t y;
         MARK("terrain lookup");
@@ -755,7 +757,6 @@ static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices, un
         if (calcite_v1_chunk_at(ctx, q->world, cx, cz, &handle))
             return -1;
         MARK("chunk snapshot");
-        count_read(tick);
         if (calcite_v1_chunk_nbt_read(ctx, handle, &buffer))
             return -1;
         MARK("scratch read");
@@ -764,24 +765,24 @@ static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices, un
         Text level = {j->level, j->len};
         int sky = !IS(level, "minecraft:the_nether") && !IS(level, "minecraft:the_end");
         MARK("parse snapshot");
-        if (n <= 0 || n >= (int)sizeof snapshot || !prepare(n, sky))
+        if (n <= 0 || n >= (int)sizeof snapshot)
+            return -1;
+        burn(DH, 8 * n + 150000);
+        if (!prepare(n, sky))
             return -1;
         share_column(ctx, q->world, cx, cz, c);
         first_beam = beams.n;
         if (!surface_only)
             collect_beacons(cx, cz);
         memset(covered, 0, sizeof covered);
+        open = 256;
         reading = 1;
-        if (n > 131072)
-            return 0;
     }
     MARK("sample slices");
-    while (layer >= 0 && *slices && *work) {
-        int cost = slice(chunk);
-        if (!cost)
+    for (; layer >= 0 && *slices && fuel_left(DH) >= 1000000; (*slices)--) {
+        if (!slice(chunk))
             return -1;
-        (*slices)--;
-        *work = (unsigned)cost < *work ? *work - cost : 0;
+        burn(DH, slice_cost);
     }
     if (layer < 0) {
         tint(chunk, first_beam);
@@ -794,13 +795,25 @@ static int sample_chunk(uint64_t ctx, Pending *q, Config c, unsigned *slices, un
 
 static int progress(uint64_t ctx, Pending *q, Config c, int64_t tick) {
     unsigned scale = (c.slices + 23) / 24;
+    unsigned left = fuel_left(DH);
+    wanted[DH] = tick;
     if (packing) {
         MARK("packing");
-        return pack_batch(262144 * scale);
+        unsigned budget = lower(262144 * scale, left / 32), all = budget;
+        if (budget < 65536)
+            return 0;
+        int result = pack_batch(&budget);
+        burn(DH, 32 * (all - budget));
+        return result;
     }
     if (encoding) {
         MARK("encoding");
-        int result = encode_batch(q->job.pos, 110000 * scale);
+        // The last batch also writes the fixed part and the block names.
+        unsigned budget = left > 2000000 ? lower(110000 * scale, (left - 1500000) / 66) : 0, all = budget;
+        if (!budget)
+            return 0;
+        int result = encode_batch(q->job.pos, &budget);
+        burn(DH, 50 * (all - budget) + (result ? 1500000 : 0));
         if (result <= 0 || !c.compress)
             return result;
         begin_packing();
@@ -808,10 +821,9 @@ static int progress(uint64_t ctx, Pending *q, Config c, int64_t tick) {
         return 0;
     }
     // Bound snapshot reads as well as slice work, even in short dimensions.
-    unsigned slices = c.slices, work = slices > 24 ? slices * 5 / 2 : 60;
-    unsigned reads = scale;
-    while (reads-- && slices && work) {
-        int result = sample_chunk(ctx, q, c, &slices, &work, tick);
+    unsigned slices = c.slices, reads = scale;
+    while (reads-- && slices) {
+        int result = sample_chunk(ctx, q, c, &slices);
         if (result <= 0)
             return result;
         if (chunk == 16) {
@@ -1372,11 +1384,30 @@ static int resolve(uint64_t ctx, Job *j, uint64_t *world) {
     return !calcite_v1_world_by_name(ctx, raw, j->len, world);
 }
 
+// A client that sends hundreds of messages in one tick must not use up everyone's instructions.
+static int flooding(uint64_t ctx, int64_t tick) {
+    static struct {
+        uint64_t player;
+        int64_t tick;
+        unsigned count;
+    } senders[256];
+    uint64_t player;
+    if (calcite_v1_connection_player(ctx, CURRENT, &player))
+        return 0;
+    unsigned slot = mix(player, player >> 32, 2) % 256;
+    if (senders[slot].player != player || senders[slot].tick != tick) {
+        senders[slot].player = player;
+        senders[slot].tick = tick;
+        senders[slot].count = 0;
+    }
+    return ++senders[slot].count > 128;
+}
+
 static void from_client(uint64_t ctx, unsigned n, int64_t tick) {
     // The largest message is a full column request.
     static uint8_t input[3 + WANTS * 16];
     uint8_t name[64];
-    if (n > sizeof input || calcite_v1_invocation_input(ctx, input, n) != (int)n)
+    if (n > sizeof input || flooding(ctx, tick) || calcite_v1_invocation_input(ctx, input, n) != (int)n)
         return;
     int len = calcite_v1_custom_payload_channel(ctx, name, sizeof name);
     if (len <= 0 || len > (int)sizeof name)
@@ -1393,6 +1424,7 @@ int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n)
     end_event();
     if (calcite_v1_server_tick(ctx, &tick))
         return 0;
+    fuel_at(tick);
     if (kind == CALCITE_V1_CALL_KIND_TASK && target == FLIGHT) {
         tick_all(ctx, tick);
         recover_tasks(ctx, tick);

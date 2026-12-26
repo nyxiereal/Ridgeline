@@ -127,7 +127,8 @@ static int bake(const char *region, int sx, int sz, const char *dir, int level) 
         return 0;
     uint64_t pos = 6 | ((uint64_t)(sx & 0x0fffffff) << 8) | ((uint64_t)(sz & 0x0fffffff) << 36);
     begin_encoding(pos, (int64_t)time(NULL) * 1000);
-    if (encode_batch(pos, 100000000) != 1)
+    unsigned budget = 100000000;
+    if (encode_batch(pos, &budget) != 1)
         return 0;
     compress_section(level);
     if (saved > FILE_LIMIT)

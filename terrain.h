@@ -14,13 +14,37 @@ static uint8_t snapshot[4194304];
 static const uint8_t *cursor, *limit;
 static int bad;
 
+static uint64_t load(const void *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
 static int equal(Text a, Text b) {
     if (a.n != b.n)
         return 0;
-    for (unsigned i = 0; i < a.n; i++)
-        if (a.p[i] != b.p[i])
+    if (a.n < 8) {
+        for (unsigned i = 0; i < a.n; i++)
+            if (a.p[i] != b.p[i])
+                return 0;
+        return 1;
+    }
+    // The tail differs most often, because names share a namespace. Check it first.
+    if (load(a.p + a.n - 8) != load(b.p + a.n - 8))
+        return 0;
+    for (unsigned i = 0; i + 8 < a.n; i += 8)
+        if (load(a.p + i) != load(b.p + i))
             return 0;
     return 1;
+}
+
+static unsigned digest(Text t) {
+    uint64_t hash = t.n;
+    for (; t.n >= 8; t.p += 8, t.n -= 8)
+        hash = (hash ^ load(t.p)) * 0x9e3779b97f4a7c15u, hash ^= hash >> 32;
+    for (; t.n; t.p++, t.n--)
+        hash = (hash ^ *t.p) * 0x9e3779b97f4a7c15u, hash ^= hash >> 32;
+    return hash;
 }
 #define IS(t, s) equal(t, (Text){TEXT(s)})
 
@@ -100,8 +124,8 @@ typedef struct {
 static int add(Name *name, Text text) {
     if (text.n > sizeof name->data - name->n)
         return 0;
-    for (unsigned i = 0; i < text.n; i++)
-        name->data[name->n++] = text.p[i];
+    memcpy(name->data + name->n, text.p, text.n);
+    name->n += text.n;
     return 1;
 }
 
@@ -172,11 +196,24 @@ static int state_name(unsigned t, Name *name) {
 }
 
 typedef struct {
-    unsigned size, bits, per, quart;
-    uint64_t words[1024];
+    unsigned size;
+    uint16_t index[4096];
     Name names[4096];
 } Palette;
 static Palette blocks, biomes;
+
+// Inlined for each common width, which halves the number of instructions per cell.
+static inline __attribute__((always_inline)) void spread(uint16_t *out, const uint8_t *in, unsigned n, unsigned bits) {
+    unsigned per = 64 / bits, mask = (1u << bits) - 1, i = 0;
+    for (; i + per <= n; i += per, in += 8) {
+        uint64_t word = __builtin_bswap64(load(in));
+        for (unsigned k = 0; k < per; k++)
+            out[i + k] = word >> (k * bits) & mask;
+    }
+    if (i < n)
+        for (uint64_t word = __builtin_bswap64(load(in)); i < n; i++, word >>= bits)
+            out[i] = word & mask;
+}
 
 static int unpack(Palette *p, unsigned t, unsigned min_bits) {
     unsigned list = FIELD(t, "palette");
@@ -184,31 +221,40 @@ static int unpack(Palette *p, unsigned t, unsigned min_bits) {
         return 0;
     p->size = 0;
     CHILDREN(i, list) if (!state_name(i, &p->names[p->size++])) return 0;
-    p->quart = 0;
-    if (p->size == 1)
+    if (p->size == 1) {
+        memset(p->index, 0, sizeof p->index);
         return 1;
+    }
     unsigned bits = min_bits;
     while ((1u << bits) < p->size)
         bits++;
-    p->bits = bits;
-    p->per = 64 / bits;
+    unsigned per = 64 / bits;
     Text data = tags[FIELD(t, "data")].value;
     // Calcite writes per-block biomes. Older snapshots can still use a 4x4x4 grid.
-    p->quart = p == &biomes && data.n == 8 * ((64 + p->per - 1) / p->per);
-    unsigned n = ((p->quart ? 64 : 4096) + p->per - 1) / p->per;
-    if (data.n != 8 * n)
+    int quart = p == &biomes && data.n == 8 * ((64 + per - 1) / per);
+    unsigned n = quart ? 64 : 4096;
+    if (data.n != 8 * ((n + per - 1) / per))
         return 0;
-    for (unsigned i = 0; i < n; i++)
-        p->words[i] = read_be(data.p + i * 8, 8);
+    switch (bits) {
+    case 4:
+        spread(p->index, data.p, n, 4);
+        break;
+    case 5:
+        spread(p->index, data.p, n, 5);
+        break;
+    case 6:
+        spread(p->index, data.p, n, 6);
+        break;
+    case 7:
+        spread(p->index, data.p, n, 7);
+        break;
+    default:
+        spread(p->index, data.p, n, bits);
+    }
+    // Walk backwards so that no cell is read after it was overwritten.
+    for (int i = 4095; quart && i >= 0; i--)
+        p->index[i] = p->index[((i >> 6) & 48) | ((i >> 4) & 12) | ((i >> 2) & 3)];
     return 1;
-}
-
-static unsigned index_at(Palette *p, unsigned i) {
-    if (p->size == 1)
-        return 0;
-    if (p->quart)
-        i = ((i >> 6) & 48) | ((i >> 4) & 12) | ((i >> 2) & 3);
-    return (p->words[i / p->per] >> ((i % p->per) * p->bits)) & ((1u << p->bits) - 1);
 }
 
 // Minecraft 26.4 texture tint colors, in dye order.
@@ -254,10 +300,7 @@ static int intern(Name *biome, Name *block) {
     if (!add(&key, (Text){biome->data, biome->n}) || !add(&key, (Text){TEXT("_DH-BSW_")}) ||
         !add(&key, (Text){block->data, block->n}))
         return -1;
-    unsigned hash = 0;
-    for (unsigned i = 0; i < key.n; i++)
-        hash = hash * 31 + key.data[i];
-    unsigned slot = hash % 8192;
+    unsigned slot = digest((Text){key.data, key.n}) % 8192;
     while (slots[slot]) {
         unsigned id = slots[slot] - 1;
         if (equal((Text){mapping[id].data, mapping[id].n}, (Text){key.data, key.n}))
@@ -285,7 +328,8 @@ typedef struct {
 static Column columns[4096];
 static unsigned sections[256];
 static int floor_y, layer;
-static uint8_t above[256];
+// Light of the section being sampled, in 16 layers of 128 bytes, and of the layer above it.
+static uint8_t lamps[17 * 128], days[17 * 128];
 typedef struct {
     int32_t x, y, z;
     uint32_t color;
@@ -327,10 +371,9 @@ static int prepare(unsigned n, int sky) {
     layer = -1;
     int light_layer = -1;
     Text cap = {0};
-    for (int i = 0; i < 256; i++) {
-        sections[i] = 0;
-        above[i] = sky ? 15 : 0;
-    }
+    memset(sections, 0, sizeof sections);
+    memset(lamps + 2048, 0, 128);
+    memset(days + 2048, sky ? 255 : 0, 128);
     CHILDREN(i, list) {
         unsigned sy = FIELD(i, "Y");
         if (tags[sy].type != 1)
@@ -351,94 +394,107 @@ static int prepare(unsigned n, int sky) {
             layer = idx;
     }
     if (light_layer == layer + 1 && cap.n)
-        for (unsigned i = 0; i < 256; i++)
-            above[i] = (cap.p[i / 2] >> ((i & 1) * 4)) & 15;
+        memcpy(days + 2048, cap.p, 128);
     return layer >= 0;
-}
-
-static unsigned nibble(Text data, unsigned i, unsigned fallback) {
-    return data.n == 2048 ? (data.p[i / 2] >> ((i & 1) * 4)) & 15 : fallback;
 }
 
 static int surface_only;
 static uint8_t covered[256];
+static unsigned open, slice_cost;
 
-static int uniform_light(Text data) {
-    if (!data.n)
-        return 1;
-    if (data.n != 2048 || (data.p[0] & 15) != data.p[0] >> 4)
-        return 0;
-    uint64_t expected = 0x0101010101010101ull * data.p[0];
-    for (unsigned i = 0; i < 2048; i += 8) {
-        uint64_t value;
-        memcpy(&value, data.p + i, 8);
-        if (value != expected)
-            return 0;
-    }
-    return 1;
+// Whether 16 cells hold the same values as the 16 above them.
+static int same_row(const uint16_t *p) {
+    return !((load(p) ^ load(p + 256)) | (load(p + 4) ^ load(p + 260)) | (load(p + 8) ^ load(p + 264)) |
+             (load(p + 12) ^ load(p + 268)));
 }
 
+// Adds the runs of one section, from the top layer to the bottom one. A block is lit by the cell
+// above it. The last run of each column stays open, with its top in `bottom`, until a change.
 static int slice(unsigned chunk) {
     unsigned t = sections[layer];
-    if (!t)
+    if (!t || !unpack(&blocks, FIELD(t, "block_states"), 4) || !unpack(&biomes, FIELD(t, "biomes"), 1))
         return 0;
-    if (!unpack(&blocks, FIELD(t, "block_states"), 4) || !unpack(&biomes, FIELD(t, "biomes"), 1))
-        return 0;
-    Text sky = tags[FIELD(t, "SkyLight")].value;
-    Text light = tags[FIELD(t, "BlockLight")].value;
-    int uniform = blocks.size == 1 && biomes.size == 1 && uniform_light(sky) && uniform_light(light);
+    Text sky = tags[FIELD(t, "SkyLight")].value, light = tags[FIELD(t, "BlockLight")].value;
+    if (light.n == 2048)
+        memcpy(lamps, light.p, 2048);
+    else
+        memset(lamps, 0, 2048);
+    if (sky.n == 2048)
+        memcpy(days, sky.p, 2048);
+    else // Without saved skylight, the layer above carries down.
+        for (unsigned y = 0; y < 16; y++)
+            memcpy(days + y * 128, days + 2048, 128);
+    // Instructions, fitted to generated terrain. One section can cost 1.5 times its estimate.
+    slice_cost = 45000 + (blocks.size > 1 ? 70000 : 0) + (biomes.size > 1 ? 70000 : 0) + (blocks.size > 16 ? 100000 : 0);
     static uint32_t pairs[512];
     static uint16_t ids[512];
     memset(ids, 0, sizeof ids);
-    for (unsigned x = 0; x < 16; x++)
+    unsigned key = UINT32_MAX, id = 0, solid = 0;
+    for (int y = 15; y >= 0; y--)
         for (unsigned z = 0; z < 16; z++) {
-            unsigned col = (chunk / 4 * 16 + x) * 64 + chunk % 4 * 16 + z;
-            Column *c = &columns[col];
-            unsigned a = z * 16 + x;
-            if (surface_only && covered[a])
+            unsigned row = y * 256 + z * 16, lit = (y + 1) * 128 + z * 8;
+            if (y < 15 && (blocks.size == 1 || same_row(blocks.index + row)) &&
+                (biomes.size == 1 || same_row(biomes.index + row)) && load(lamps + lit) == load(lamps + lit + 128) &&
+                load(days + lit) == load(days + lit + 128))
                 continue;
-            for (int y = 15; y >= 0; y--) {
-                unsigned i = y * 256 + a;
-                unsigned b = index_at(&blocks, i), m = index_at(&biomes, i);
-                if (b >= blocks.size || m >= biomes.size)
-                    return 0;
-                unsigned key = m * 4096 + b, slot = (m * 31 + b) % 512;
-                if (!ids[slot] || pairs[slot] != key) {
-                    int id = intern(&biomes.names[m], &blocks.names[b]);
-                    if (id < 0)
-                        return 0;
-                    pairs[slot] = key;
-                    ids[slot] = id + 1;
+            slice_cost += 1500;
+            for (unsigned x = 0; x < 16; x++) {
+                unsigned shift = (x & 1) * 4, at = lit + x / 2;
+                if ((surface_only && covered[z * 16 + x]) ||
+                    (y < 15 && blocks.index[row + x] == blocks.index[row + x + 256] &&
+                     (biomes.size == 1 || biomes.index[row + x] == biomes.index[row + x + 256]) &&
+                     !(((lamps[at] ^ lamps[at + 128]) | (days[at] ^ days[at + 128])) >> shift & 15)))
+                    continue;
+                unsigned b = blocks.index[row + x], m = biomes.index[row + x], pair = m * 4096 + b;
+                if (pair != key) {
+                    unsigned slot = (m * 31 + b) % 512;
+                    if (!ids[slot] || pairs[slot] != pair) {
+                        int found = b < blocks.size && m < biomes.size ? intern(&biomes.names[m], &blocks.names[b]) : -1;
+                        if (found < 0)
+                            return 0;
+                        pairs[slot] = pair;
+                        ids[slot] = found + 1;
+                    }
+                    key = pair;
+                    id = ids[slot] - 1;
+                    solid = !IS(((Text){blocks.names[b].data, blocks.names[b].n}), "AIR");
                 }
-                unsigned id = ids[slot] - 1, bottom = layer * 16 + y;
-                unsigned illumination = above[a];
-                above[a] = (nibble(light, i, 0) << 4) | nibble(sky, i, above[a] & 15);
-                unsigned span = 1;
-                if (uniform && above[a] == illumination) {
-                    span = y + 1;
-                    bottom -= y;
-                    y = 0;
-                }
+                unsigned top = layer * 16 + y + 1;
+                unsigned illumination = (lamps[at] >> shift & 15) << 4 | (days[at] >> shift & 15);
+                Column *c = &columns[(chunk / 4 * 16 + x) * 64 + chunk % 4 * 16 + z];
                 Run *last = c->n ? &c->runs[c->n - 1] : 0;
-                if (last && last->id == id && last->light == illumination) {
-                    last->height += span;
-                    last->bottom = bottom;
-                } else {
+                if (last) {
+                    if (last->id == id && last->light == illumination)
+                        continue;
                     if (c->n == 512)
                         return 0;
-                    c->runs[c->n++] = (Run){id, span, bottom, illumination};
+                    last->height = last->bottom - top;
+                    last->bottom = top;
                 }
-                if (surface_only && !IS(((Text){blocks.names[b].data, blocks.names[b].n}), "AIR")) {
-                    Run *top = &c->runs[c->n - 1];
-                    top->height += top->bottom;
-                    top->bottom = 0;
-                    covered[a] = 1;
-                    break;
+                c->runs[c->n++] = (Run){id, 0, top, illumination};
+                slice_cost += 120;
+                if (surface_only && solid) {
+                    c->runs[c->n - 1] = (Run){id, top, 0, illumination};
+                    covered[z * 16 + x] = 1;
+                    open--;
                 }
             }
         }
-    layer--;
-    return uniform ? 1 : 4;
+    memcpy(lamps + 2048, lamps, 128);
+    memcpy(days + 2048, days, 128);
+    if (surface_only && !open)
+        layer = 0; // Nothing below shows.
+    if (layer--)
+        return 1;
+    for (unsigned i = 0; i < 256; i++) {
+        Column *c = &columns[(chunk / 4 * 16 + i / 16) * 64 + chunk % 4 * 16 + i % 16];
+        Run *last = &c->runs[c->n - 1];
+        if (!last->height) {
+            last->height = last->bottom;
+            last->bottom = 0;
+        }
+    }
+    return 1;
 }
 
 static void tint(unsigned chunk, unsigned first) {

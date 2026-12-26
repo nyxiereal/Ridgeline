@@ -84,7 +84,7 @@ static void begin_packing(void) {
     memcpy(packed, dto, 12);
 }
 
-static int pack_batch(unsigned budget) {
+static int pack_batch(unsigned *budget) {
     while (pack_part < 8) {
         if (!pack_left) {
             pack_left = read_be(dto + pack_from, 4);
@@ -98,6 +98,8 @@ static int pack_batch(unsigned budget) {
         }
         while (pack_left) {
             unsigned n = pack_left < LZ4_BLOCK ? pack_left : LZ4_BLOCK;
+            if (n > *budget)
+                return 0;
             if (pack_at + n + 64 > sizeof packed)
                 return 1; // Keep the raw section.
             unsigned size = lz4_block(dto + pack_from, n, packed + pack_at + 4, n);
@@ -111,11 +113,7 @@ static int pack_batch(unsigned budget) {
             pack_at += 4 + size;
             pack_from += n;
             pack_left -= n;
-            if (!pack_left)
-                break;
-            if (n >= budget)
-                return 0;
-            budget -= n;
+            *budget -= n;
         }
         pack_at = le32(packed, pack_at, 0);
         unsigned size = pack_at - pack_size - 4;

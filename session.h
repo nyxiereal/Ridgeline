@@ -10,7 +10,7 @@ typedef struct {
 static const char defaults[] =
     "radius = 64\nrequests_per_second = 2\ncache_seconds = 120\ngeneration = 1\nupdates = 1\n"
     "slices_per_tick = 24\nanti_xray = 0\nbaked_overworld = 0\nflight_prefetch = 0\n"
-    "distant_horizons = 1\nvoxy = 1\ncolumns_per_tick = 2\nupdate_seconds = 10\ncompression = 1\n"
+    "distant_horizons = 1\nvoxy = 1\ncolumns_per_tick = 4\nupdate_seconds = 10\ncompression = 1\n"
     "bandwidth = 0\ntotal_bandwidth = 0\ngeneration_radius = 0\ngeneration_center_x = 0\n"
     "generation_center_z = 0\nlevel_prefix = \"\"\nserver_key = \"\"\nfar_players = 0\n"
     "far_player_distance = 2048\nfar_player_markers = 0\nmap_data = 1\n";
@@ -89,7 +89,7 @@ static Config config(uint64_t ctx) {
                  .flight = OPT("flight_prefetch", 0, 0, 1),
                  .dh = OPT("distant_horizons", 1, 0, 1),
                  .voxy = OPT("voxy", 1, 0, 1),
-                 .columns = OPT("columns_per_tick", 2, 1, 16),
+                 .columns = OPT("columns_per_tick", 4, 1, 16),
                  .update_seconds = OPT("update_seconds", 10, 1, 300),
                  // Calcite adds missing keys on load, so only a hand-edited file uses this fallback.
                  .compress = OPT("compression", 0, 0, 1),
@@ -140,7 +140,7 @@ typedef struct {
     unsigned ask_r, wants, next, rank;
     uint32_t ask_world;
     uint64_t voxy_world, task;
-    int64_t served, last_batch;
+    int64_t served;
     uint32_t done[WANTS / 32];
     Want want[WANTS];
     struct {
@@ -216,6 +216,31 @@ static DhConfig dh_agreed(Config c, Session *s, Text world) {
     return ours;
 }
 
+// Calcite stops a callback after 20 million instructions, and disables the plugin when that keeps
+// happening. All callbacks also share 10 ms per tick. Each expensive step estimates its cost, and the
+// two protocols share this many estimated instructions per tick.
+#define FUEL 15000000u
+enum { DH, VOXY };
+static unsigned fuel[2];
+static int64_t fuel_tick = -1, wanted[2] = {-100, -100};
+
+static void fuel_at(int64_t tick) {
+    if (tick != fuel_tick)
+        fuel[DH] = fuel[VOXY] = 0;
+    fuel_tick = tick;
+}
+
+static unsigned fuel_left(unsigned kind) {
+    unsigned left = fuel[DH] + fuel[VOXY] < FUEL ? FUEL - fuel[DH] - fuel[VOXY] : 0;
+    // While both have work, each keeps to its half after its first step.
+    if (!fuel[kind] || fuel_tick - wanted[!kind] > 2)
+        return left;
+    unsigned own = fuel[kind] < FUEL / 2 ? FUEL / 2 - fuel[kind] : 0;
+    return own < left ? own : left;
+}
+
+static void burn(unsigned kind, unsigned cost) { fuel[kind] += cost < FUEL ? cost : FUEL; }
+
 // Limits are in kilobytes per second, as in DH. Zero means no limit.
 static int64_t refill(int64_t *credit, int64_t *at, int64_t tick, unsigned limit) {
     if (!limit)
@@ -232,7 +257,6 @@ static int64_t refill(int64_t *credit, int64_t *at, int64_t tick, unsigned limit
 
 static int64_t total_credit, total_tick = -1, burst_tick = -1;
 static int64_t burst;
-enum { DH, VOXY };
 
 // Limits bursts as well, when a batch of disk reads finishes together.
 static unsigned quota(Session *s, unsigned kind, int64_t tick, unsigned limit, Config c) {
