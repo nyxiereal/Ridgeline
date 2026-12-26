@@ -518,7 +518,7 @@ const tests = {
     const between = read(sim, p)
     assert.equal(only(between, 'voxel_column').length, 0)
     // A section of a world that the player left is refused.
-    assert.equal(one(between, 'error').future, 5)
+    assert.deepEqual(one(between, 'error'), { future: 5, code: 1, text: 'Outside Ridgeline range' })
     want(sim, p, [[0, 0]])
     // DH writes dots as D and slashes as S.
     ask(sim, p, 6, 0, 0, { level: 'my:miningSworldD1' })

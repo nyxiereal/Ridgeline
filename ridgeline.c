@@ -969,8 +969,13 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         return;
     }
     Config c = config(ctx);
-    if (tick > q->deadline || calcite_v1_server_now_millis(ctx, &now) ||
-        !eligible(ctx, j->player, q->world, j->pos, c.radius))
+    unsigned reason = REJECTED;
+    if (!eligible(ctx, j->player, q->world, j->pos, c.radius)) {
+        // The player moved on while the section waited.
+        reason = FAR_AWAY;
+        goto failed;
+    }
+    if (tick > q->deadline || calcite_v1_server_now_millis(ctx, &now))
         goto failed;
 
     int disk = disk_enabled(c, (Text){j->level, j->len});
@@ -1067,7 +1072,7 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         return;
 failed:
     if (j->type == REQUEST)
-        reject(ctx, conn, j->future, REJECTED);
+        reject(ctx, conn, j->future, reason);
     finish(i);
 }
 
