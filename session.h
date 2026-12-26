@@ -144,7 +144,7 @@ typedef struct {
     uint32_t done[WANTS / 32];
     Want want[WANTS];
     struct {
-        int64_t pos, tick;
+        int64_t pos, tick, time;
     } recent[256];
 
     // Bytes this player may still receive, for DH and for Voxy.

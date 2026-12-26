@@ -499,8 +499,9 @@ static void serve(uint64_t ctx, Session *s, int64_t tick, Config c) {
             type = NOT_GENERATED;
         else if (want->time > 0 && unchanged(w, x, z, want->time))
             type = UP_TO_DATE;
-        else if (s->recent[slot].tick && s->recent[slot].pos == want->pos && tick - s->recent[slot].tick < SENT_AGAIN)
-            goto done; // On its way. The client asks again if it doesn't arrive.
+        else if (s->recent[slot].tick && s->recent[slot].pos == want->pos &&
+                 tick - s->recent[slot].tick < SENT_AGAIN && want->time < s->recent[slot].time)
+            goto done; // Sent moments ago and not yet acknowledged by a newer time. The client retries if it is lost.
         if (!type) {
             Cached *e = cached_column(loc.world, x, z);
             int source = e && e->zstd ? FROM_STORE : FROM_CHUNK;
@@ -547,6 +548,7 @@ static void serve(uint64_t ctx, Session *s, int64_t tick, Config c) {
                     if (!send_column(ctx, s, w, want, column_arena + e->base, e->len, e->time, source, e->zstd)) {
                         s->recent[slot].pos = want->pos;
                         s->recent[slot].tick = tick;
+                        s->recent[slot].time = e->time;
                     }
                 }
             }

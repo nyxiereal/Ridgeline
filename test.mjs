@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { deflateSync, gzipSync, zstdDecompressSync } from 'node:zlib'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { be, byte, compound, palette, tag, utf } from './nbt.mjs'
 
 const channel = 'distant_horizons:msg'
 let world = 'minecraft:overworld'
@@ -10,18 +11,6 @@ const current = 9n << 56n
 const memory = (ptr, n) => Buffer.from(wasm.memory.buffer, ptr, n)
 let input, job, pending = false, tick = 100n, samples = 0
 const sent = [], tasks = [], tickets = []
-const be = (value, n = 4) => {
-  const b = Buffer.alloc(n)
-  b.writeUIntBE(value >>> 0, 0, n)
-  return b
-}
-const byte = value => be(value, 1)
-const utf = s => Buffer.concat([be(s.length, 2), Buffer.from(s)])
-const tag = (type, key, ...values) => Buffer.concat([byte(type), utf(key), ...values])
-const compound = (...values) => Buffer.concat([...values, byte(0)])
-const palette = (name, type, names, data) => tag(10, name, compound(
-  tag(9, 'palette', byte(type), be(names.length), ...names),
-  ...(data ? [tag(12, 'data', be(data.length / 8), data)] : [])))
 const air = palette('block_states', 8, [utf('minecraft:air')])
 const biome = palette('biomes', 8, [utf('minecraft:desert')])
 const terrain = palette('block_states', 10, [

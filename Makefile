@@ -13,6 +13,7 @@ build/ridgeline.wasm: ridgeline.c entry.s $(HEADERS) plugin.toml $(SDK)/include/
 .PHONY: test test-bake
 test: build/ridgeline.wasm
 	node test.mjs
+	node test_lods.mjs
 
 build/bake: bake.c ridgeline.c $(HEADERS) $(SDK)/include/calcite_v1.h
 	mkdir -p build
@@ -21,4 +22,5 @@ build/bake: bake.c ridgeline.c $(HEADERS) $(SDK)/include/calcite_v1.h
 
 test-bake: build/ridgeline.wasm build/bake
 	node test.mjs --bake
+	node test_lods.mjs --bake
 	python3 -B test_flight.py
