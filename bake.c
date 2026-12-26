@@ -107,10 +107,50 @@ static void compress_section(int level) {
     memcpy(dto, packed, saved);
 }
 
+// The columns of one section for Voxy clients: the position, the time, then 16 lengths and frames.
+static uint8_t frames[FILE_LIMIT];
+static unsigned frames_n;
+
+static void begin_columns(uint64_t pos, uint64_t time) {
+    for (unsigned k = 0; k < 8; k++) {
+        frames[k] = pos >> (56 - 8 * k);
+        frames[8 + k] = time >> (56 - 8 * k);
+    }
+    frames_n = 16;
+}
+
+static int add_column(int level) {
+    unsigned n = encode_column(0);
+    if (!n || frames_n + 4 >= sizeof frames)
+        return 0;
+    size_t size = ZSTD_compress(frames + frames_n + 4, sizeof frames - frames_n - 4, column_body, n, level);
+    if (ZSTD_isError(size))
+        return 0;
+    for (unsigned j = 0; j < 4; j++)
+        frames[frames_n + j] = size >> (24 - 8 * j);
+    frames_n += 4 + size;
+    return 1;
+}
+
+static void write_file(const char *dir, const char *part, uint64_t pos, const uint8_t *data, size_t n) {
+    char path[1024];
+    if (snprintf(path, sizeof path, "%s%s/%016llx", dir, part, (unsigned long long)pos) >= (int)sizeof path)
+        exit(2);
+    FILE *out = fopen(path, "wbx");
+    if (!out || fwrite(data, 1, n, out) != n || fclose(out)) {
+        perror(path);
+        exit(1);
+    }
+}
+
+// Writes `dir`/<position>, and `dir`/voxy/<position> if that directory exists.
 static int bake(const char *region, int sx, int sz, const char *dir, int level) {
     static Nbt chunks[1024];
     uint8_t wanted[1024] = {0};
-    int ok = 1;
+    uint64_t pos = 6 | ((uint64_t)(sx & 0x0fffffff) << 8) | ((uint64_t)(sz & 0x0fffffff) << 36);
+    int64_t now = (int64_t)time(NULL) * 1000;
+    char voxy[1024];
+    int ok = snprintf(voxy, sizeof voxy, "%s/voxy", dir) < (int)sizeof voxy, both = ok && !access(voxy, W_OK);
 #define REGION_INDEX(k) ((((sz * 4 + (k) % 4) & 31) * 32) + ((sx * 4 + (k) / 4) & 31))
     for (int k = 0; k < 16; k++)
         wanted[REGION_INDEX(k)] = 1;
@@ -120,27 +160,23 @@ static int bake(const char *region, int sx, int sz, const char *dir, int level) 
     memset(slots, 0, sizeof slots);
     for (unsigned k = 0; k < 4096; k++)
         columns[k].n = 0;
+    begin_columns(pos, now);
     for (int k = 0; ok && k < 16; k++)
-        ok = load_column_chunk(chunks[REGION_INDEX(k)], sx * 4 + k / 4, sz * 4 + k % 4, k);
+        ok = load_column_chunk(chunks[REGION_INDEX(k)], sx * 4 + k / 4, sz * 4 + k % 4, k) &&
+             (!both || add_column(level));
     free_region(chunks);
     if (!ok)
         return 0;
-    uint64_t pos = 6 | ((uint64_t)(sx & 0x0fffffff) << 8) | ((uint64_t)(sz & 0x0fffffff) << 36);
-    begin_encoding(pos, (int64_t)time(NULL) * 1000);
+    begin_encoding(pos, now);
     unsigned budget = 100000000;
     if (encode_batch(pos, &budget) != 1)
         return 0;
     compress_section(level);
     if (saved > FILE_LIMIT)
         return 0;
-    char path[1024];
-    if (snprintf(path, sizeof path, "%s/%016llx", dir, (unsigned long long)pos) >= (int)sizeof path)
-        exit(2);
-    FILE *out = fopen(path, "wbx");
-    if (!out || fwrite(dto, 1, saved, out) != saved || fclose(out)) {
-        perror(path);
-        exit(1);
-    }
+    write_file(dir, "", pos, dto, saved);
+    if (both)
+        write_file(dir, "/voxy", pos, frames, frames_n);
     return 1;
 }
 

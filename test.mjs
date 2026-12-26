@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { deflateSync, gzipSync, zstdDecompressSync } from 'node:zlib'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 
 const channel = 'distant_horizons:msg'
 let world = 'minecraft:overworld'
@@ -540,6 +540,14 @@ if (process.argv.includes('--bake')) {
     assert.equal(execFileSync('build/bake', [dir, file]).toString().trim(), '0 r.-1.0.mca')
     writeFileSync(file, region)
     assert.equal(execFileSync('build/bake', [dir, file]).toString().trim(), '1 r.-1.0.mca')
+    assert(!existsSync(dir + '/voxy'))
+    // The Voxy columns are extra files, written only where their folder exists.
+    const both = dir + '/both'
+    mkdirSync(both + '/voxy', {recursive: true})
+    assert.equal(execFileSync('build/bake', [both, file]).toString().trim(), '1 r.-1.0.mca')
+    writeFileSync('build/columns.bin', readFileSync(both + '/voxy/0000001fffffff06'))
+    mkdirSync('build/region', {recursive: true})
+    writeFileSync('build/region/r.-1.0.mca', region)
     const actual = readFileSync(dir + '/0000001fffffff06')
     assert.equal(actual.at(-20), 4)
     assert(actual.length < baked.length)

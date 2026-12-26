@@ -3,7 +3,10 @@ import unittest
 from concurrent.futures import Future
 from pathlib import Path
 
-from flight import BATCH, Planner, key
+from flight import BATCH, Planner, encode, key
+
+
+REGION = Path(__file__).resolve().parent / 'build/region/r.-1.0.mca'
 
 
 class FlightTest(unittest.TestCase):
@@ -47,6 +50,29 @@ class FlightTest(unittest.TestCase):
         p.advance(2, lambda x, z: ready)
         self.assertFalse(p.pending)
         self.assertTrue(set(batch).issubset(p.known))
+
+    def test_section_needs_both_files(self):
+        voxy = self.cache / 'voxy'
+        voxy.mkdir()
+        both, one = key(1, 1), key(2, 2)
+        for path in (self.cache / f'{both:016x}', voxy / f'{both:016x}', self.cache / f'{one:016x}'):
+            path.touch()
+        p = Planner(self.cache)
+        self.assertEqual(p.known, {both})
+        (self.cache / f'{key(0, 0):016x}').touch()
+        self.assertIn(key(0, 0), p.take(0, [(0, 0)]))
+
+    @unittest.skipUnless(REGION.exists(), 'node test.mjs --bake writes the region')
+    def test_encode_links_both_files(self):
+        x, z = -1, 1
+        name = f'{key(x, z):016x}'
+        self.assertTrue(encode(REGION.parent, self.cache, x, z))
+        self.assertEqual([f.name for f in self.cache.iterdir()], [name])
+        before = (self.cache / name).stat().st_ino
+        (self.cache / 'voxy').mkdir()
+        self.assertTrue(encode(REGION.parent, self.cache, x, z))
+        self.assertGreater((self.cache / 'voxy' / name).stat().st_size, 80)
+        self.assertEqual((self.cache / name).stat().st_ino, before)
 
     def test_unsaved(self):
         p = self.planner

@@ -20,23 +20,33 @@ def key(x, z):
     return 6 | ((x & 0xfffffff) << 8) | ((z & 0xfffffff) << 36)
 
 
+def folders(cache):
+    """The DH folder, and the Voxy one when the server has it."""
+    voxy = cache / 'voxy'
+    return [cache, voxy] if voxy.is_dir() else [cache]
+
+
 def encode(region, cache, x, z):
     name = f'{key(x, z):016x}'
-    target = cache / name
-    if target.exists():
+    targets = folders(cache)
+    if all((folder / name).exists() for folder in targets):
         return True
     source = region / f'r.{x >> 3}.{z >> 3}.mca'
     if not source.exists():
         return False
     # Link only complete sections. A concurrent live write takes precedence.
     with tempfile.TemporaryDirectory(dir=cache.parent) as stage:
+        stages = [Path(stage) / folder.relative_to(cache) for folder in targets]
+        for folder in stages[1:]:
+            folder.mkdir()
         result = subprocess.run([BAKE, stage, source, str(x), str(z)])
         if result.returncode:
             return False
-        try:
-            os.link(Path(stage) / name, target)
-        except FileExistsError:
-            pass
+        for folder, target in zip(stages, targets):
+            try:
+                os.link(folder / name, target / name)
+            except FileExistsError:
+                pass
     return True
 
 
@@ -50,8 +60,10 @@ def priority(x, z, dx, dz):
 class Planner:
     def __init__(self, cache):
         self.cache = cache
-        self.known = {int(f.name, 16) for f in cache.iterdir()
-                      if len(f.name) == 16 and all(c in '0123456789abcdef' for c in f.name)}
+        self.known = set.intersection(*(
+            {int(f.name, 16) for f in folder.iterdir()
+             if len(f.name) == 16 and all(c in '0123456789abcdef' for c in f.name)}
+            for folder in folders(cache)))
         self.prior = []
         self.window = None
         self.todo = []
@@ -129,7 +141,7 @@ class Planner:
                 if now - self.retry[pos] < cooldown:
                     continue
                 del self.retry[pos]
-            if (self.cache / f'{code:016x}').exists():
+            if all((folder / f'{code:016x}').exists() for folder in folders(self.cache)):
                 self.known.add(code)
                 continue
             self.pending[pos] = (now, None)
